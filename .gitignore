@@ -1,0 +1,23 @@
+# .NET / C#
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Node / React / Vite
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Local PostgreSQL & Logs
+.pgdata/
+.pg_init_pw.tmp
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db

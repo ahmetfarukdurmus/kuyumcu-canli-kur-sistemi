@@ -1,0 +1,92 @@
+using KuyumcuKur.Api.Data;
+using KuyumcuKur.Api.Hubs;
+using KuyumcuKur.Api.Services;
+using Microsoft.EntityFrameworkCore;
+
+var builder = WebApplication.CreateBuilder(args);
+
+// 1. Options
+builder.Services.Configure<RateEngineOptions>(
+    builder.Configuration.GetSection(RateEngineOptions.SectionName));
+
+// 2. PostgreSQL + EF Core
+var connectionString = builder.Configuration.GetConnectionString("DefaultConnection")
+    ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection is not configured.");
+
+builder.Services.AddDbContext<AppDbContext>(options =>
+    options.UseNpgsql(connectionString));
+
+// 3. Caching, SignalR, Controllers & Swagger
+builder.Services.AddMemoryCache();
+builder.Services.AddSignalR();
+builder.Services.AddControllers();
+builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSwaggerGen();
+
+// 4. HttpClient for External Real Data Sources (Harem Altın, Altınkaynak, Truncgil)
+builder.Services.AddHttpClient("ExternalRateProviders", client =>
+{
+    client.DefaultRequestHeaders.TryAddWithoutValidation(
+        "User-Agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    client.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7");
+    client.Timeout = TimeSpan.FromSeconds(5);
+});
+
+// 5. Domain Services & Background 3-Second Engine
+builder.Services.AddSingleton<RateEngineState>();
+builder.Services.AddSingleton<RateCalculationService>();
+builder.Services.AddSingleton<RateCacheService>();
+
+builder.Services.AddSingleton<LiveSimulationProvider>();
+builder.Services.AddSingleton<IRateProvider, HaremAltinProvider>();
+builder.Services.AddSingleton<IRateProvider, AltinKaynakProvider>();
+builder.Services.AddSingleton<IRateProvider, TruncgilProvider>();
+builder.Services.AddSingleton<IRateProvider>(sp => sp.GetRequiredService<LiveSimulationProvider>());
+
+builder.Services.AddHostedService<MarketRateBackgroundService>();
+
+// 6. CORS (React Vite frontend + SignalR credentials)
+var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>()
+    ?? new[] { "http://localhost:5173", "http://127.0.0.1:5173" };
+
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy("FrontendPolicy", policy =>
+    {
+        policy.WithOrigins(allowedOrigins)
+            .AllowAnyHeader()
+            .AllowAnyMethod()
+            .AllowCredentials();
+    });
+});
+
+var app = builder.Build();
+
+// Auto-create database tables & seed initial data anchored to live real market prices
+using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    var providers = scope.ServiceProvider.GetServices<IRateProvider>();
+    var engineState = scope.ServiceProvider.GetRequiredService<RateEngineState>();
+    var calculator = scope.ServiceProvider.GetRequiredService<RateCalculationService>();
+    var logger = scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("DbSeeder");
+
+    await DbSeeder.SeedAsync(db, providers, engineState, calculator, logger);
+
+    var cacheService = scope.ServiceProvider.GetRequiredService<RateCacheService>();
+    await cacheService.EnsureLoadedAsync();
+}
+
+if (app.Environment.IsDevelopment())
+{
+    app.UseSwagger();
+    app.UseSwaggerUI();
+}
+
+app.UseCors("FrontendPolicy");
+
+app.MapControllers();
+app.MapHub<RatesHub>("/hubs/rates");
+
+app.Run();
