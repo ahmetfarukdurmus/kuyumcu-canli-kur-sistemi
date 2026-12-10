@@ -23,9 +23,29 @@ import {
   TrendingUp,
   TrendingDown,
   ArrowRight,
+  Filter,
 } from 'lucide-react';
 import { api } from '../services/api';
-import { formatPrice, formatFullDateTime } from '../utils/formatters';
+import { formatPrice, formatInvoiceDate } from '../utils/formatters';
+
+function isJewelryInvoice(inv) {
+  const evrak = (inv?.evrakNo || '').trim().toUpperCase();
+  if (
+    evrak.startsWith('ALS-') ||
+    evrak.startsWith('STS-') ||
+    evrak.startsWith('TZG-') ||
+    evrak.startsWith('KYM-')
+  ) {
+    return true;
+  }
+  const aciklama = (inv?.aciklama || '').toUpperCase();
+  return aciklama.includes('KYM-');
+}
+
+function isJewelryStock(st) {
+  const kod = (st?.kod || '').trim().toUpperCase();
+  return kod.startsWith('KYM-');
+}
 
 function formatSignedTl(val) {
   const num = Number(val ?? 0);
@@ -43,6 +63,7 @@ export default function HasBalancePage({ onNavigateToPos }) {
   const [analysis, setAnalysis] = useState(null);
   const [stocks, setStocks] = useState([]);
   const [activeSubTab, setActiveSubTab] = useState('invoices'); // 'invoices' | 'stocks'
+  const [onlyJewelry, setOnlyJewelry] = useState(true);
   const [loading, setLoading] = useState(true);
   const [seeding, setSeeding] = useState(false);
   const [showConfig, setShowConfig] = useState(false);
@@ -115,27 +136,98 @@ export default function HasBalancePage({ onNavigateToPos }) {
     }
   };
 
+  const filteredInvoices = useMemo(() => {
+    const all = analysis?.invoices || [];
+    if (!onlyJewelry) return all;
+    return all.filter(isJewelryInvoice);
+  }, [analysis, onlyJewelry]);
+
+  const filteredStocks = useMemo(() => {
+    if (!onlyJewelry) return stocks;
+    return stocks.filter(isJewelryStock);
+  }, [stocks, onlyJewelry]);
+
+  const viewMetrics = useMemo(() => {
+    if (!analysis) return null;
+
+    const currentHasSell = Number(analysis.currentHasSellRate ?? 0);
+    const purchases = filteredInvoices.filter((i) => i.faturaTuru === 'ALIS');
+    const sales = filteredInvoices.filter((i) => i.faturaTuru !== 'ALIS');
+
+    const totalPurchaseTl = purchases.reduce((sum, i) => sum + Number(i.gToplam ?? 0), 0);
+    const totalSalesTl = sales.reduce((sum, i) => sum + Number(i.gToplam ?? 0), 0);
+    const netTlProfit = totalSalesTl - totalPurchaseTl;
+
+    const totalPurchaseHasGrams = purchases.reduce(
+      (sum, i) => sum + Number(i.hasEquivalentGrams ?? 0),
+      0
+    );
+    const totalSalesHasGrams = sales.reduce(
+      (sum, i) => sum + Number(i.hasEquivalentGrams ?? 0),
+      0
+    );
+    const netHasGrams = totalSalesHasGrams - totalPurchaseHasGrams;
+
+    const netHasValueTodayTl = netHasGrams * currentHasSell;
+    const nominalVsRealGapTl = netTlProfit - netHasValueTodayTl;
+    const isCapitalEroding = netHasGrams < 0;
+
+    let headlineMessage;
+    let detailMessage;
+
+    if (filteredInvoices.length === 0) {
+      headlineMessage = onlyJewelry
+        ? 'Kuyumculuk faturası bulunamadı.'
+        : 'Henüz analiz edilecek alış/satış faturası bulunmuyor.';
+      detailMessage =
+        'Bilsoft Demo Verisi Yükle butonuyla örnek kuyumcu faturalarını yükleyebilir veya Tüm Bilsoft Kayıtları filtresine geçebilirsiniz.';
+    } else if (netTlProfit > 0 && netHasGrams < 0) {
+      headlineMessage = `TL'de +${formatPrice(netTlProfit, 0)} ₺ kârdasınız ama kur artışı nedeniyle sermayeniz has bazında ${formatPrice(netHasGrams, 2)} gr eridi!`;
+      detailMessage = `Nominal TL bilançosu kâr gösterse de, sattığınız altını bugünkü Has Altın kuru (${formatPrice(currentHasSell, 2)} ₺/gr) ile yerine koymak için ${formatPrice(Math.abs(netHasValueTodayTl), 0)} ₺ ek sermaye gerekiyor.`;
+    } else if (netHasGrams >= 0) {
+      headlineMessage = `Gerçek sermayeniz has altın bazında +${formatPrice(netHasGrams, 2)} gr büyüdü (TL Kârı: ${netTlProfit >= 0 ? '+' : ''}${formatPrice(netTlProfit, 0)} ₺).`;
+      detailMessage = `Alış ve satış faturalarınızın işlem tarihlerindeki Has Altın karşılıklarına göre bugünkü güncel değerle +${formatPrice(netHasValueTodayTl, 0)} ₺ reel altın sermaye artışı sağladınız.`;
+    } else {
+      headlineMessage = `Hem TL (${formatPrice(netTlProfit, 0)} ₺) hem Has Altın (${formatPrice(netHasGrams, 2)} gr) bazında açık görünüyor.`;
+      detailMessage =
+        'Stok alım tutarlarınız mevcut satış faturalarınızın üzerinde; kalan fiziksel stoklar satıldıkça has dengesi pozitife dönecektir.';
+    }
+
+    return {
+      currentHasSellRate: currentHasSell,
+      purchaseCount: purchases.length,
+      salesCount: sales.length,
+      totalPurchaseTl,
+      totalSalesTl,
+      netTlProfit,
+      totalPurchaseHasGrams,
+      totalSalesHasGrams,
+      netHasGrams,
+      netHasValueTodayTl,
+      nominalVsRealGapTl,
+      isCapitalEroding,
+      headlineMessage,
+      detailMessage,
+    };
+  }, [analysis, filteredInvoices, onlyJewelry]);
+
   const chartData = useMemo(() => {
-    const list = analysis?.invoices || [];
-    return [...list]
+    return [...filteredInvoices]
       .reverse()
       .map((inv) => ({
-        name: inv.evrakNo,
-        date: new Date(inv.fatTarih).toLocaleDateString('tr-TR', {
-          day: '2-digit',
-          month: '2-digit',
-        }),
+        name: inv.evrakNo || `#${inv.id}`,
+        date: formatInvoiceDate(inv.fatTarih),
         signedHas: Number(inv.signedHasGrams ?? 0),
         signedTl: Number(inv.signedTl ?? 0),
         hasRate: Number(inv.hasRateAtDate ?? 0),
         tur: inv.faturaTuru,
         unvan: inv.unvan,
       }));
-  }, [analysis]);
+  }, [filteredInvoices]);
 
   const conn = analysis?.connection;
-  const isEroding = Boolean(analysis?.isCapitalEroding);
-  const hasInvoices = (analysis?.invoices?.length ?? 0) > 0;
+  const isEroding = Boolean(viewMetrics?.isCapitalEroding);
+  const hasInvoices = filteredInvoices.length > 0;
 
   return (
     <div className="space-y-5">
@@ -311,7 +403,7 @@ export default function HasBalancePage({ onNavigateToPos }) {
       )}
 
       {/* ANA UYARI / HAS SERMAYE DURUM BANNERI */}
-      {analysis && (
+      {viewMetrics && (
         <div
           className={`rounded-2xl border p-5 shadow-sm flex flex-wrap items-center justify-between gap-4 ${
             !hasInvoices
@@ -347,10 +439,10 @@ export default function HasBalancePage({ onNavigateToPos }) {
                     : 'text-[#16A34A]'
                 }`}
               >
-                {analysis.headlineMessage}
+                {viewMetrics.headlineMessage}
               </div>
               <p className="text-xs sm:text-sm text-[#475569] mt-1">
-                {analysis.detailMessage}
+                {viewMetrics.detailMessage}
               </p>
             </div>
           </div>
@@ -367,7 +459,7 @@ export default function HasBalancePage({ onNavigateToPos }) {
       )}
 
       {/* 4 KARŞILAŞTIRMA KPI KARTI */}
-      {analysis && (
+      {viewMetrics && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {/* 1. Nominal TL Kâr/Zarar */}
           <div className="bg-white rounded-2xl border border-[#E2E8F0] p-5 shadow-sm">
@@ -377,12 +469,12 @@ export default function HasBalancePage({ onNavigateToPos }) {
               </span>
               <div
                 className={`w-8 h-8 rounded-lg flex items-center justify-center border ${
-                  analysis.netTlProfit >= 0
+                  viewMetrics.netTlProfit >= 0
                     ? 'bg-green-50 border-green-200 text-[#16A34A]'
                     : 'bg-red-50 border-red-200 text-[#DC2626]'
                 }`}
               >
-                {analysis.netTlProfit >= 0 ? (
+                {viewMetrics.netTlProfit >= 0 ? (
                   <TrendingUp className="w-4 h-4" />
                 ) : (
                   <TrendingDown className="w-4 h-4" />
@@ -391,14 +483,14 @@ export default function HasBalancePage({ onNavigateToPos }) {
             </div>
             <div
               className={`text-2xl font-extrabold tabular-nums ${
-                analysis.netTlProfit >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'
+                viewMetrics.netTlProfit >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'
               }`}
             >
-              {formatSignedTl(analysis.netTlProfit)}
+              {formatSignedTl(viewMetrics.netTlProfit)}
             </div>
             <p className="text-xs text-[#475569] mt-1 tabular-nums">
-              Satış: {formatPrice(analysis.totalSalesTl, 0)} ₺ • Alış:{' '}
-              {formatPrice(analysis.totalPurchaseTl, 0)} ₺
+              Satış: {formatPrice(viewMetrics.totalSalesTl, 0)} ₺ • Alış:{' '}
+              {formatPrice(viewMetrics.totalPurchaseTl, 0)} ₺
             </p>
           </div>
 
@@ -414,7 +506,7 @@ export default function HasBalancePage({ onNavigateToPos }) {
               </span>
               <div
                 className={`w-8 h-8 rounded-lg flex items-center justify-center border ${
-                  analysis.netHasGrams >= 0
+                  viewMetrics.netHasGrams >= 0
                     ? 'bg-green-50 border-green-200 text-[#16A34A]'
                     : 'bg-red-50 border-red-200 text-[#DC2626]'
                 }`}
@@ -424,14 +516,14 @@ export default function HasBalancePage({ onNavigateToPos }) {
             </div>
             <div
               className={`text-2xl font-extrabold tabular-nums ${
-                analysis.netHasGrams >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'
+                viewMetrics.netHasGrams >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'
               }`}
             >
-              {formatSignedGrams(analysis.netHasGrams)}
+              {formatSignedGrams(viewMetrics.netHasGrams)}
             </div>
             <p className="text-xs text-[#475569] mt-1 tabular-nums">
-              Satış: {formatPrice(analysis.totalSalesHasGrams, 2)} gr • Alış:{' '}
-              {formatPrice(analysis.totalPurchaseHasGrams, 2)} gr
+              Satış: {formatPrice(viewMetrics.totalSalesHasGrams, 2)} gr • Alış:{' '}
+              {formatPrice(viewMetrics.totalPurchaseHasGrams, 2)} gr
             </p>
           </div>
 
@@ -442,18 +534,18 @@ export default function HasBalancePage({ onNavigateToPos }) {
                 Reel Has Farkı (Bugünkü ₺)
               </span>
               <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200 tabular-nums">
-                Has: {formatPrice(analysis.currentHasSellRate, 2)} ₺
+                Has: {formatPrice(viewMetrics.currentHasSellRate, 2)} ₺
               </span>
             </div>
             <div
               className={`text-2xl font-extrabold tabular-nums ${
-                analysis.netHasValueTodayTl >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'
+                viewMetrics.netHasValueTodayTl >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'
               }`}
             >
-              {formatSignedTl(analysis.netHasValueTodayTl)}
+              {formatSignedTl(viewMetrics.netHasValueTodayTl)}
             </div>
             <p className="text-xs text-[#475569] mt-1 tabular-nums">
-              TL Yanılsama Farkı: {formatPrice(analysis.nominalVsRealGapTl, 0)} ₺
+              TL Yanılsama Farkı: {formatPrice(viewMetrics.nominalVsRealGapTl, 0)} ₺
             </p>
           </div>
 
@@ -468,12 +560,12 @@ export default function HasBalancePage({ onNavigateToPos }) {
               </div>
             </div>
             <div className="text-2xl font-extrabold text-[#0F172A] tabular-nums">
-              {analysis.salesCount + analysis.purchaseCount}{' '}
+              {viewMetrics.salesCount + viewMetrics.purchaseCount}{' '}
               <span className="text-sm font-semibold text-[#475569]">Fatura</span>
             </div>
             <p className="text-xs text-[#475569] mt-1 tabular-nums">
-              {analysis.salesCount} Satış • {analysis.purchaseCount} Alış • {stocks.length}{' '}
-              Stok Kartı
+              {viewMetrics.salesCount} Satış • {viewMetrics.purchaseCount} Alış •{' '}
+              {filteredStocks.length} Stok Kartı
             </p>
           </div>
         </div>
@@ -553,7 +645,7 @@ export default function HasBalancePage({ onNavigateToPos }) {
               }`}
             >
               <FileText className="w-3.5 h-3.5" />
-              <span>Fatura Has Analiz Dökümü ({analysis?.invoices?.length || 0})</span>
+              <span>Fatura Has Analiz Dökümü ({filteredInvoices.length})</span>
             </button>
 
             <button
@@ -566,7 +658,34 @@ export default function HasBalancePage({ onNavigateToPos }) {
               }`}
             >
               <Package className="w-3.5 h-3.5" />
-              <span>Bilsoft Stok Kartları ({stocks.length})</span>
+              <span>Bilsoft Stok Kartları ({filteredStocks.length})</span>
+            </button>
+          </div>
+
+          {/* Kuyum İşlemleri / Tüm Bilsoft Kayıtları Geçiş Filtresi */}
+          <div className="inline-flex items-center gap-1 bg-white p-1 rounded-xl border border-[#E2E8F0]">
+            <Filter className="w-3.5 h-3.5 text-[#475569] ml-2 mr-1" />
+            <button
+              type="button"
+              onClick={() => setOnlyJewelry(true)}
+              className={`px-3 py-1 rounded-lg text-xs font-bold transition ${
+                onlyJewelry
+                  ? 'bg-amber-600 text-white shadow-sm'
+                  : 'text-[#475569] hover:text-[#0F172A]'
+              }`}
+            >
+              Sadece Kuyum İşlemleri
+            </button>
+            <button
+              type="button"
+              onClick={() => setOnlyJewelry(false)}
+              className={`px-3 py-1 rounded-lg text-xs font-bold transition ${
+                !onlyJewelry
+                  ? 'bg-[#0F172A] text-white shadow-sm'
+                  : 'text-[#475569] hover:text-[#0F172A]'
+              }`}
+            >
+              Tüm Bilsoft Kayıtları ({analysis?.invoices?.length || 0})
             </button>
           </div>
         </div>
@@ -587,7 +706,7 @@ export default function HasBalancePage({ onNavigateToPos }) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E2E8F0] text-sm">
-                {(analysis?.invoices || []).length === 0 ? (
+                {filteredInvoices.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="py-12 text-center text-[#475569]">
                       Fatura bulunamadı. Başlamak için üstteki{' '}
@@ -596,17 +715,17 @@ export default function HasBalancePage({ onNavigateToPos }) {
                     </td>
                   </tr>
                 ) : (
-                  analysis.invoices.map((inv) => {
+                  filteredInvoices.map((inv) => {
                     const isAlis = inv.faturaTuru === 'ALIS';
                     return (
                       <tr key={`${inv.id}-${inv.evrakNo}`} className="hover:bg-[#F8FAFC] transition-colors">
                         <td className="py-3 px-4">
                           <span className="font-mono text-xs font-bold px-2 py-0.5 rounded-md bg-[#F8FAFC] border border-[#E2E8F0] text-[#0F172A]">
-                            {inv.evrakNo}
+                            {inv.evrakNo || `#${inv.id}`}
                           </span>
                         </td>
                         <td className="py-3 px-4 text-xs text-[#475569] tabular-nums whitespace-nowrap">
-                          {formatFullDateTime(inv.fatTarih)}
+                          {formatInvoiceDate(inv.fatTarih)}
                         </td>
                         <td className="py-3 px-4">
                           <span
@@ -668,14 +787,14 @@ export default function HasBalancePage({ onNavigateToPos }) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E2E8F0] text-sm">
-                {stocks.length === 0 ? (
+                {filteredStocks.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="py-12 text-center text-[#475569]">
                       Kayıtlı Bilsoft stoğu yok. &ldquo;Bilsoft Demo Verisi Yükle&rdquo; ile örnek stokları ekleyebilirsiniz.
                     </td>
                   </tr>
                 ) : (
-                  stocks.map((st) => (
+                  filteredStocks.map((st) => (
                     <tr key={`${st.id}-${st.kod}`} className="hover:bg-[#F8FAFC] transition-colors">
                       <td className="py-3 px-4 font-mono text-xs font-bold text-[#475569]">
                         {st.kod}

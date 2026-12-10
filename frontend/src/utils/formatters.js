@@ -88,3 +88,26 @@ export function formatFullDateTime(isoString) {
     minute: '2-digit',
   });
 }
+
+export function formatInvoiceDate(isoString) {
+  if (!isoString) return '-';
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) return '-';
+
+  const datePart = date.toLocaleDateString('tr-TR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  });
+
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const timePart = `${hh}:${mm}`;
+
+  // Bilsoft V4 tarihleri UTC 00:00Z döndüğünde TR (+03:00) 03:00 veya 00:00 görünür -> saati gizle
+  if (timePart === '00:00' || timePart === '03:00') {
+    return datePart;
+  }
+
+  return `${datePart} ${timePart}`;
+}
