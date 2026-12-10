@@ -556,9 +556,13 @@ public sealed class BilsoftApiService
         };
 
         int invoicesCreated = 0;
+        var seedErrors = new List<string>();
         HashSet<string> existingEvrakNos;
+        LiveBilsoftContext? liveCtx = null;
+
         if (liveConnected)
         {
+            liveCtx = await ResolveLiveBilsoftContextAsync(token!, cancellationToken);
             var liveInvs = await FetchLiveInvoicesFromBilsoftAsync(token!, cancellationToken) ?? new List<BilsoftInvoiceDto>();
             existingEvrakNos = liveInvs.Select(i => i.EvrakNo).ToHashSet(StringComparer.OrdinalIgnoreCase);
         }
@@ -571,6 +575,18 @@ public sealed class BilsoftApiService
         var localEvrakNos = (await db.BilsoftInvoices.Select(i => i.EvrakNo).ToListAsync(cancellationToken))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+        var stockCodeByEvrak = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ALS-2026-001"] = "KYM-22BLZ",
+            ["ALS-2026-002"] = "KYM-CEYREK",
+            ["ALS-2026-003"] = "KYM-14YZK",
+            ["STS-2026-001"] = "KYM-22BLZ",
+            ["STS-2026-002"] = "KYM-18KLY",
+            ["STS-2026-003"] = "KYM-ATA",
+            ["STS-2026-004"] = "KYM-22BLZ",
+            ["STS-2026-005"] = "KYM-24GR"
+        };
+
         foreach (var inv in demoInvoices)
         {
             if (existingEvrakNos.Contains(inv.EvrakNo))
@@ -578,10 +594,21 @@ public sealed class BilsoftApiService
 
             if (liveConnected)
             {
-                var externalId = await PostInvoiceToLiveBilsoftAsync(token!, inv, cancellationToken);
-                inv.ExternalId = externalId;
-                inv.SyncedToBilsoft = externalId.HasValue;
-                if (externalId.HasValue) invoicesCreated++;
+                stockCodeByEvrak.TryGetValue(inv.EvrakNo, out var stockCode);
+                var (externalId, liveErr) = await PostInvoiceToLiveBilsoftAsync(
+                    token!, inv, liveCtx!, stockCode, 1m, cancellationToken);
+
+                if (externalId.HasValue)
+                {
+                    inv.ExternalId = externalId;
+                    inv.SyncedToBilsoft = true;
+                    invoicesCreated++;
+                }
+                else
+                {
+                    seedErrors.Add($"{inv.EvrakNo}: {liveErr ?? "Bilsoft V4 fatura kaydı başarısız."}");
+                    continue;
+                }
             }
             else
             {
@@ -598,12 +625,15 @@ public sealed class BilsoftApiService
 
         return new SeedDemoResultDto
         {
-            Success = true,
-            SyncedToLiveBilsoft = liveConnected,
+            Success = seedErrors.Count == 0,
+            SyncedToLiveBilsoft = liveConnected && seedErrors.Count == 0,
             StocksCreated = stocksCreated,
             InvoicesCreated = invoicesCreated,
+            Errors = seedErrors,
             Message = liveConnected
-                ? $"{stocksCreated} stok ve {invoicesCreated} örnek fatura doğrudan canlı Bilsoft V4 API'ye gönderildi."
+                ? (seedErrors.Count == 0
+                    ? $"{stocksCreated} stok ve {invoicesCreated} örnek kuyumcu faturası doğrudan canlı Bilsoft V4 hesabına (Cari/Stok/Depo/Kasa eşleşmeli) işlendi."
+                    : $"{stocksCreated} stok, {invoicesCreated} fatura canlı Bilsoft V4'e işlendi; {seedErrors.Count} fatura hata döndürdü: {seedErrors[0]}")
                 : $"{stocksCreated} örnek kuyumcu stoğu ve {invoicesCreated} geçmiş tarihli alış/satış faturası yerel Bilsoft ayna deposuna yüklendi."
         };
     }
@@ -842,13 +872,41 @@ public sealed class BilsoftApiService
         bool syncedLive = false;
         if (!string.IsNullOrEmpty(token))
         {
-            var externalId = await PostInvoiceToLiveBilsoftAsync(token, invoiceRecord, cancellationToken);
-            if (externalId.HasValue)
+            var liveCtx = await ResolveLiveBilsoftContextAsync(token, cancellationToken);
+            var (externalId, liveError) = await PostInvoiceToLiveBilsoftAsync(
+                token,
+                invoiceRecord,
+                liveCtx,
+                request.ProductCode,
+                Math.Max(1m, request.Grams),
+                cancellationToken);
+
+            if (!externalId.HasValue)
             {
-                invoiceRecord.ExternalId = externalId;
-                invoiceRecord.SyncedToBilsoft = true;
-                syncedLive = true;
+                return new PosCheckoutResponseDto
+                {
+                    Success = false,
+                    BlockedByLossGuard = false,
+                    SyncedToLiveBilsoft = false,
+                    Message = $"Canlı Bilsoft V4 fatura kaydı reddedildi: {liveError ?? "Bilinmeyen API hatası"}",
+                    UsedHasSellRate = hasSell,
+                    UsedHasBuyRate = hasBuy,
+                    PureGoldGramsSold = pureGoldSold,
+                    ProductGoldCostTl = productGoldCostTl,
+                    MinimumAllowedSaleTl = minimumAllowedSaleTl,
+                    GrossSalePriceTl = grossSalePriceTl,
+                    ScrapTotalPureHasGrams = scrapPureHasGrams,
+                    ScrapDeductionTl = scrapDeductionTl,
+                    PosCommissionTl = posCommissionTl,
+                    NetCollectibleTl = netCollectibleTl,
+                    NetProfitTl = netProfitTl,
+                    NetProfitHasGrams = netProfitHasGrams
+                };
             }
+
+            invoiceRecord.ExternalId = externalId;
+            invoiceRecord.SyncedToBilsoft = true;
+            syncedLive = true;
         }
 
         using var scope = _scopeFactory.CreateScope();
@@ -1037,7 +1095,232 @@ public sealed class BilsoftApiService
         }
     }
 
-    private async Task<int?> PostInvoiceToLiveBilsoftAsync(string token, BilsoftInvoiceRecord inv, CancellationToken cancellationToken)
+    private sealed record LiveBilsoftContext(
+        int CariId,
+        string CariKod,
+        string CariUnvan,
+        string CariGrup,
+        int CariGrupId,
+        int KasaId,
+        int DepoId,
+        int BirimId,
+        string BirimAd,
+        List<BilsoftStockDto> LiveStocks);
+
+    /// <summary>
+    /// Canlı Bilsoft V4 hesabındaki gerçek CariId (yoksa "Perakende Kuyum Müşterisi" oluşturur),
+    /// KasaId (Merkez TL Kasa), DepoId, BirimId ve KYM-* StokId bilgilerini çeker.
+    /// </summary>
+    private async Task<LiveBilsoftContext> ResolveLiveBilsoftContextAsync(string token, CancellationToken cancellationToken)
+    {
+        var client = CreateAuthorizedClient(token);
+
+        var stocksTask = FetchLiveStocksFromBilsoftAsync(token, cancellationToken);
+        var cariTask = ResolveOrCreateDefaultCariAsync(client, cancellationToken);
+        var kasaTask = FetchFirstIdAsync(client, "/api/Kasalar/getall", preferDovizTurId: 2, defaultId: 1, cancellationToken);
+        var depoTask = FetchFirstIdAsync(client, "/api/StokDepo/getall", preferDovizTurId: null, defaultId: 1, cancellationToken);
+        var birimTask = FetchFirstBirimAsync(client, cancellationToken);
+
+        await Task.WhenAll(stocksTask, cariTask, kasaTask, depoTask, birimTask);
+
+        var (cariId, cariKod, cariUnvan, cariGrup, cariGrupId) = cariTask.Result;
+        var (birimId, birimAd) = birimTask.Result;
+
+        return new LiveBilsoftContext(
+            CariId: cariId,
+            CariKod: cariKod,
+            CariUnvan: cariUnvan,
+            CariGrup: cariGrup,
+            CariGrupId: cariGrupId,
+            KasaId: kasaTask.Result,
+            DepoId: depoTask.Result,
+            BirimId: birimId,
+            BirimAd: birimAd,
+            LiveStocks: stocksTask.Result ?? new List<BilsoftStockDto>());
+    }
+
+    private async Task<(int Id, string Kod, string Unvan, string Grup, int GrupId)> ResolveOrCreateDefaultCariAsync(
+        HttpClient client,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var reqContent = new StringContent("{}", Encoding.UTF8, "application/json");
+            using var resp = await client.PostAsync($"{_options.BaseUrl}/api/CariKart/getall", reqContent, cancellationToken);
+            if (resp.IsSuccessStatusCode)
+            {
+                var body = await resp.Content.ReadAsStringAsync(cancellationToken);
+                using var doc = JsonDocument.Parse(body);
+                if (TryGetDataArray(doc.RootElement, out var arr))
+                {
+                    JsonElement? firstCari = null;
+                    foreach (var el in arr.EnumerateArray())
+                    {
+                        firstCari ??= el.Clone();
+                        var unvan = ReadString(el, "faturaUnvan");
+                        var kod = ReadString(el, "cariKod");
+                        if (kod.Equals("KYM-MUSTERI", StringComparison.OrdinalIgnoreCase) ||
+                            unvan.Contains("Perakende Kuyum", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return (
+                                ReadInt(el, "id"),
+                                string.IsNullOrWhiteSpace(kod) ? "KYM-MUSTERI" : kod,
+                                string.IsNullOrWhiteSpace(unvan) ? "Perakende Kuyum Müşterisi" : unvan,
+                                ReadString(el, "grup", "MÜŞTERİLER"),
+                                ReadInt(el, "grupId") > 0 ? ReadInt(el, "grupId") : 2
+                            );
+                        }
+                    }
+
+                    // "Perakende Kuyum Müşterisi" yoksa canlı Bilsoft'ta oluşturmayı dene
+                    var created = await TryCreateKuyumCariAsync(client, cancellationToken);
+                    if (created.HasValue)
+                        return created.Value;
+
+                    // Oluşturulamazsa mevcut ilk gerçek cariyi kullan
+                    if (firstCari.HasValue)
+                    {
+                        var el = firstCari.Value;
+                        return (
+                            ReadInt(el, "id"),
+                            ReadString(el, "cariKod", "1"),
+                            ReadString(el, "faturaUnvan", "Perakende Kuyum Müşterisi"),
+                            ReadString(el, "grup", "MÜŞTERİLER"),
+                            ReadInt(el, "grupId") > 0 ? ReadInt(el, "grupId") : 2
+                        );
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Bilsoft V4 /api/CariKart/getall lookup failed.");
+        }
+
+        return (1, "1", "Perakende Kuyum Müşterisi", "MÜŞTERİLER", 2);
+    }
+
+    private async Task<(int Id, string Kod, string Unvan, string Grup, int GrupId)?> TryCreateKuyumCariAsync(
+        HttpClient client,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var payload = new
+            {
+                cariKod = "KYM-MUSTERI",
+                faturaUnvan = "Perakende Kuyum Müşterisi",
+                yetkili = "Perakende Müşteri",
+                grup = "MÜŞTERİLER",
+                grupId = 2,
+                vergiDairesi = "Merkez",
+                vergiNo = "11111111111",
+                faturaIl = "İstanbul",
+                faturaIlce = "Merkez",
+                faturaAdres = "Kuyumcu Tezgah Satışı",
+                faturaUlke = "Türkiye",
+                varsayilanKasa = "Merkez Kasa",
+                varsayilanVadeGunu = 0,
+                riskLimiti = "0",
+                riskLimitDovizTurId = 2,
+                personelMi = 0,
+                subeAdi = _options.SubeAd,
+                kullaniciAdi = _options.KullaniciAdi
+            };
+
+            using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+            using var resp = await client.PostAsync($"{_options.BaseUrl}/api/CariKart/add", content, cancellationToken);
+            var body = await resp.Content.ReadAsStringAsync(cancellationToken);
+            if (!resp.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("Bilsoft V4 /api/CariKart/add returned HTTP {Code}: {Body}", (int)resp.StatusCode, body);
+                return null;
+            }
+
+            var newId = TryExtractIdFromResponse(body);
+            if (newId.HasValue && newId.Value > 0)
+            {
+                return (newId.Value, "KYM-MUSTERI", "Perakende Kuyum Müşterisi", "MÜŞTERİLER", 2);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Bilsoft V4 /api/CariKart/add failed.");
+        }
+
+        return null;
+    }
+
+    private async Task<int> FetchFirstIdAsync(
+        HttpClient client,
+        string path,
+        int? preferDovizTurId,
+        int defaultId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var content = new StringContent("{}", Encoding.UTF8, "application/json");
+            using var resp = await client.PostAsync($"{_options.BaseUrl}{path}", content, cancellationToken);
+            if (!resp.IsSuccessStatusCode) return defaultId;
+
+            var body = await resp.Content.ReadAsStringAsync(cancellationToken);
+            using var doc = JsonDocument.Parse(body);
+            if (!TryGetDataArray(doc.RootElement, out var arr)) return defaultId;
+
+            int? fallback = null;
+            foreach (var el in arr.EnumerateArray())
+            {
+                var id = ReadInt(el, "id");
+                if (id <= 0) continue;
+                fallback ??= id;
+
+                if (preferDovizTurId.HasValue && ReadInt(el, "dovizTurId") == preferDovizTurId.Value)
+                    return id;
+            }
+
+            return fallback ?? defaultId;
+        }
+        catch
+        {
+            return defaultId;
+        }
+    }
+
+    private async Task<(int Id, string Birim)> FetchFirstBirimAsync(HttpClient client, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var content = new StringContent("{}", Encoding.UTF8, "application/json");
+            using var resp = await client.PostAsync($"{_options.BaseUrl}/api/StokBirim/getall", content, cancellationToken);
+            if (!resp.IsSuccessStatusCode) return (1, "Adet");
+
+            var body = await resp.Content.ReadAsStringAsync(cancellationToken);
+            using var doc = JsonDocument.Parse(body);
+            if (!TryGetDataArray(doc.RootElement, out var arr)) return (1, "Adet");
+
+            foreach (var el in arr.EnumerateArray())
+            {
+                var id = ReadInt(el, "id");
+                var ad = ReadString(el, "birim", "Adet");
+                if (id > 0) return (id, ad);
+            }
+        }
+        catch
+        {
+            // ignore
+        }
+
+        return (1, "Adet");
+    }
+
+    private async Task<(int? ExternalId, string? ErrorMessage)> PostInvoiceToLiveBilsoftAsync(
+        string token,
+        BilsoftInvoiceRecord inv,
+        LiveBilsoftContext ctx,
+        string? preferredStockCodeOrId,
+        decimal quantity,
+        CancellationToken cancellationToken)
     {
         try
         {
@@ -1046,11 +1329,41 @@ public sealed class BilsoftApiService
             var localDt = inv.FatTarih.AddHours(3);
             var isoDate = localDt.ToString("yyyy-MM-dd'T'00:00:00");
 
+            // Gerçek KYM-* stok kartını bul
+            BilsoftStockDto? matchedStock = null;
+            if (!string.IsNullOrWhiteSpace(preferredStockCodeOrId))
+            {
+                matchedStock = ctx.LiveStocks.FirstOrDefault(s =>
+                    s.Kod.Equals(preferredStockCodeOrId, StringComparison.OrdinalIgnoreCase) ||
+                    s.Id.ToString() == preferredStockCodeOrId);
+            }
+            matchedStock ??= ctx.LiveStocks.FirstOrDefault(s => s.Kod.StartsWith("KYM-", StringComparison.OrdinalIgnoreCase))
+                             ?? ctx.LiveStocks.FirstOrDefault();
+
+            var stokId = matchedStock?.Id ?? 1;
+            var urunKodu = matchedStock?.Kod ?? "KYM-22BLZ";
+            var barkod = string.IsNullOrWhiteSpace(matchedStock?.Barkod) ? "8690022000011" : matchedStock!.Barkod;
+            var urunAd = matchedStock?.Ad ?? "22 Ayar Kuyum Ürünü";
+            var birimAd = string.IsNullOrWhiteSpace(matchedStock?.Birim) ? ctx.BirimAd : matchedStock!.Birim;
+
+            var qty = quantity > 0m ? quantity : 1m;
+            var unitPrice = Math.Round(inv.GToplam / qty, 2);
+            var qtyStr = qty.ToString("0.##", CultureInfo.InvariantCulture);
+            var descPrefix = isPurchase ? "Alış" : "Satış";
+            var fullDesc = $"{descPrefix} - {inv.Unvan} | {inv.Aciklama}";
+
+            // Bilsoft V4 Fatura/Add tam ilişkisel nesne grafiği (CariKart + CariIsl + KasalarIsl + FatIsl + StokIsl)
             var payload = new
             {
-                cariId = 1,
-                cariKod = "1",
-                unvan = inv.Unvan,
+                cariId = ctx.CariId,
+                cariKod = ctx.CariKod,
+                unvan = string.IsNullOrWhiteSpace(inv.Unvan) ? ctx.CariUnvan : inv.Unvan,
+                adres = "Kuyumcu İşlemi",
+                vd = "Merkez",
+                vn = "11111111111",
+                il = "İstanbul",
+                ilce = "Merkez",
+                ulke = "Türkiye",
                 evrakNo = inv.EvrakNo,
                 fatTarih = isoDate,
                 sevkTarih = isoDate,
@@ -1059,9 +1372,10 @@ public sealed class BilsoftApiService
                 kdv = inv.Kdv,
                 gtoplam = inv.GToplam,
                 odenen = inv.GToplam,
-                alinan = inv.GToplam,
+                alinan = inv.Toplam,
                 maliyet = inv.Maliyet,
-                odemeSekli = inv.OdemeSekli,
+                iskonto = 0m,
+                odemeSekli = "Nakit",
                 odemeSekliId = 2,
                 faturaTuru = isPurchase ? "ALIŞ FATURASI" : "SATIŞ FATURASI",
                 faturaTurId = isPurchase ? 2 : 1,
@@ -1069,27 +1383,162 @@ public sealed class BilsoftApiService
                 dovizTurId = 2,
                 dovizKur = "1",
                 eFaturaDovizKur = "1",
+                eFaturaSenaryo = "Normal",
+                tevkifatOran = "Yok",
+                tevkifatTutar = 0m,
+                otvTutar = 0m,
+                oivTutar = 0m,
                 aciklama = inv.Aciklama,
                 subeAdi = _options.SubeAd,
-                kullaniciAdi = _options.KullaniciAdi
+                kullaniciAdi = _options.KullaniciAdi,
+                cariKart = new[]
+                {
+                    new
+                    {
+                        id = ctx.CariId,
+                        cariKod = ctx.CariKod,
+                        faturaUnvan = ctx.CariUnvan,
+                        grup = ctx.CariGrup,
+                        grupId = ctx.CariGrupId,
+                        subeAdi = _options.SubeAd,
+                        kullaniciAdi = _options.KullaniciAdi,
+                        cariIsl = new[]
+                        {
+                            new
+                            {
+                                cariId = ctx.CariId,
+                                tarih = isoDate,
+                                vade = isoDate,
+                                odemeSekli = "Nakit",
+                                odemeSekliId = 2,
+                                aciklama = fullDesc,
+                                borc = inv.GToplam,
+                                alacak = inv.GToplam,
+                                tip = "4",
+                                evrakNo = inv.EvrakNo,
+                                odendiMi = true,
+                                dovizTurId = 2,
+                                dovizKur = 1.0m,
+                                subeAdi = _options.SubeAd,
+                                kullaniciAdi = _options.KullaniciAdi
+                            }
+                        }
+                    }
+                },
+                kasalarIsl = new
+                {
+                    kasalarId = ctx.KasaId,
+                    tip = isPurchase ? "ÇIKIŞ" : "GİRİŞ",
+                    tipId = isPurchase ? 2 : 1,
+                    tarih = isoDate,
+                    tutar = inv.GToplam,
+                    aciklama = fullDesc,
+                    evrakNo = inv.EvrakNo,
+                    dovizTurId = 2,
+                    dovizKur = 1.0m,
+                    subeAdi = _options.SubeAd,
+                    kullaniciAdi = _options.KullaniciAdi
+                },
+                fatIsl = new[]
+                {
+                    new
+                    {
+                        stokId = stokId,
+                        urunKodu = urunKodu,
+                        barkod = barkod,
+                        ad = urunAd,
+                        miktar = qtyStr,
+                        brfiyat = unitPrice,
+                        topfiyat = inv.Toplam,
+                        gtopfiyat = inv.GToplam,
+                        kdvTutar = inv.Kdv,
+                        kdvOran = "0",
+                        maliyet = inv.Maliyet,
+                        iskontoOran = 0m,
+                        iskontoTutar = 0m,
+                        birim = birimAd,
+                        depoId = ctx.DepoId,
+                        kdvDahil = "Kdv Dahil",
+                        otvDahil = "Ötv Hariç",
+                        oivDahil = "Öiv Hariç",
+                        kdvDahilId = 1,
+                        otvDahilId = 4,
+                        oivDahilId = 6,
+                        satisDovizTurId = 2,
+                        satisDovizKur = 1.0m,
+                        alisDovizTurId = 2,
+                        alisDovizKur = 1.0m,
+                        subeAdi = _options.SubeAd,
+                        kullaniciAdi = _options.KullaniciAdi
+                    }
+                },
+                stokIsl = new[]
+                {
+                    new
+                    {
+                        stokId = stokId,
+                        tur = isPurchase ? "GİRİŞ" : "ÇIKIŞ",
+                        tipId = isPurchase ? 1 : 2,
+                        adet = qtyStr,
+                        tarih = isoDate,
+                        aciklama = fullDesc,
+                        depoId = ctx.DepoId,
+                        hedefdepoId = 0,
+                        lotId = 0,
+                        subeAdi = _options.SubeAd,
+                        kullaniciAdi = _options.KullaniciAdi
+                    }
+                }
             };
 
             using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
             using var resp = await client.PostAsync($"{_options.BaseUrl}/api/Fatura/Add", content, cancellationToken);
             var body = await resp.Content.ReadAsStringAsync(cancellationToken);
+
             if (!resp.IsSuccessStatusCode)
             {
+                var errMsg = ExtractBilsoftMessage(body) ?? $"HTTP {(int)resp.StatusCode}: {body}";
                 _logger.LogWarning("Bilsoft V4 /api/Fatura/Add HTTP {Code} for {EvrakNo}: {Body}", (int)resp.StatusCode, inv.EvrakNo, body);
-                return null;
+                return (null, errMsg);
             }
 
-            return TryExtractIdFromResponse(body) ?? 1;
+            // HTTP 200 dönse bile Bilsoft zarfında success:false kontrolü yap
+            if (IsBilsoftFailureEnvelope(body, out var envelopeErr))
+            {
+                _logger.LogWarning("Bilsoft V4 /api/Fatura/Add returned success=false for {EvrakNo}: {Msg}", inv.EvrakNo, envelopeErr);
+                return (null, envelopeErr);
+            }
+
+            var createdId = TryExtractIdFromResponse(body) ?? 1;
+            _logger.LogInformation("Bilsoft V4 /api/Fatura/Add succeeded for {EvrakNo} (Id={Id}).", inv.EvrakNo, createdId);
+            return (createdId, null);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Bilsoft V4 /api/Fatura/Add failed for {EvrakNo}.", inv.EvrakNo);
-            return null;
+            return (null, ex.Message);
         }
+    }
+
+    private static bool IsBilsoftFailureEnvelope(string json, out string errorMessage)
+    {
+        errorMessage = string.Empty;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("success", out var succEl) &&
+                succEl.ValueKind == JsonValueKind.False)
+            {
+                errorMessage = ExtractBilsoftMessage(json) ?? "Bilsoft API işlemi reddetti (success=false).";
+                return true;
+            }
+        }
+        catch
+        {
+            // ignore
+        }
+
+        return false;
     }
 
     private HttpClient CreateAuthorizedClient(string token)

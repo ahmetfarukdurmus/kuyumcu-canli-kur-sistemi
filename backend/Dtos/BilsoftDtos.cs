@@ -102,6 +102,7 @@ public sealed class SeedDemoResultDto
     public int StocksCreated { get; set; }
     public int InvoicesCreated { get; set; }
     public string Message { get; set; } = string.Empty;
+    public List<string> Errors { get; set; } = new();
 }
 
 public sealed class PosRateLockDto
