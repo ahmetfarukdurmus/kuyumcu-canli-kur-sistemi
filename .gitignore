@@ -6,6 +6,8 @@ obj/
 *.suo
 *.userosscache
 *.sln.docstates
+appsettings.Development.json
+backend/appsettings.Development.json
 
 # Node / React / Vite
 node_modules/

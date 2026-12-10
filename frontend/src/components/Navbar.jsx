@@ -9,6 +9,8 @@ import {
   Radio,
   WifiOff,
   RefreshCw,
+  Scale,
+  Calculator,
 } from 'lucide-react';
 import { formatClock } from '../utils/formatters';
 
@@ -16,6 +18,8 @@ const NAV_TABS = [
   { id: 'vitrin', label: 'Vitrin Panosu', icon: Tv },
   { id: 'market', label: 'Tüm Kurlar', icon: Table2 },
   { id: 'history', label: 'Grafik & Geçmiş', icon: LineChart },
+  { id: 'has-balance', label: 'Has Kâr/Zarar', icon: Scale },
+  { id: 'counter-pos', label: 'Tezgah POS', icon: Calculator },
   { id: 'admin', label: 'Yönetim Paneli', icon: SlidersHorizontal },
 ];
 

@@ -67,6 +67,7 @@ public static class DbSeeder
         CancellationToken cancellationToken = default)
     {
         await db.Database.EnsureCreatedAsync(cancellationToken);
+        await EnsureBilsoftTablesAsync(db, cancellationToken);
 
         var providerList = providers.ToList();
 
@@ -255,6 +256,49 @@ public static class DbSeeder
 
             logger.LogInformation("Seeded {Count} realistic price_history records anchored to live market prices.", allHistory.Count);
         }
+    }
+
+    private static async Task EnsureBilsoftTablesAsync(AppDbContext db, CancellationToken cancellationToken)
+    {
+        await db.Database.ExecuteSqlRawAsync(@"
+CREATE TABLE IF NOT EXISTS bilsoft_stocks (
+    id SERIAL PRIMARY KEY,
+    external_id INTEGER NULL,
+    kod VARCHAR(60) NOT NULL UNIQUE,
+    ad VARCHAR(200) NOT NULL,
+    grup VARCHAR(100) NOT NULL DEFAULT 'Kuyumculuk',
+    a_fiyat NUMERIC(18,2) NOT NULL DEFAULT 0,
+    s_fiyat NUMERIC(18,2) NOT NULL DEFAULT 0,
+    birim VARCHAR(30) NOT NULL DEFAULT 'GR',
+    kdv_oran VARCHAR(16) NOT NULL DEFAULT '0',
+    barkod VARCHAR(80) NOT NULL DEFAULT '',
+    milyem NUMERIC(10,4) NOT NULL DEFAULT 0.9160,
+    gram_agirlik NUMERIC(18,4) NOT NULL DEFAULT 1,
+    aciklama VARCHAR(400) NOT NULL DEFAULT '',
+    synced_to_bilsoft BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS bilsoft_invoices (
+    id SERIAL PRIMARY KEY,
+    external_id INTEGER NULL,
+    evrak_no VARCHAR(60) NOT NULL UNIQUE,
+    fatura_turu VARCHAR(20) NOT NULL DEFAULT 'SATIS',
+    unvan VARCHAR(200) NOT NULL DEFAULT '',
+    fat_tarih TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    toplam NUMERIC(18,2) NOT NULL DEFAULT 0,
+    kdv NUMERIC(18,2) NOT NULL DEFAULT 0,
+    gtoplam NUMERIC(18,2) NOT NULL DEFAULT 0,
+    maliyet NUMERIC(18,2) NOT NULL DEFAULT 0,
+    odeme_sekli VARCHAR(60) NOT NULL DEFAULT 'Nakit',
+    para_birimi VARCHAR(16) NOT NULL DEFAULT 'TL',
+    aciklama VARCHAR(600) NOT NULL DEFAULT '',
+    has_rate_at_date NUMERIC(18,4) NULL,
+    synced_to_bilsoft BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS ix_bilsoft_invoices_fat_tarih ON bilsoft_invoices (fat_tarih);
+", cancellationToken);
     }
 
     private static async Task EnsureDataSourcesAsync(AppDbContext db, ILogger logger, CancellationToken cancellationToken)

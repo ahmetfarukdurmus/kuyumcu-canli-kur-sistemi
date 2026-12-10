@@ -96,6 +96,10 @@ Tarayıcıdan **`http://localhost:5173`** adresini açın.
 | `GET` | `/api/rates/{code}/history?range=1h\|24h\|7d\|30d` | Grafik verileri ve dönem özet istatistikleri |
 | `GET / PUT` | `/api/admin/margins` | Kuyumcu marj, yuvarlama ve vitrin ayarları (anında SignalR yayını) |
 | `GET / POST` | `/api/admin/sources` | Veri kaynağı sağlık durumu, devre kesici ve simülasyon kontrolü |
+| `GET / POST` | `/api/bilsoft/status`, `/api/bilsoft/configure` | Bilsoft V4 API bağlantı durumu ve canlı firma oturumu yapılandırması |
+| `GET / POST` | `/api/bilsoft/stocks`, `/api/bilsoft/invoices`, `/api/bilsoft/seed-demo` | Bilsoft stok/fatura listeleri ve tek tıkla kuyumcu demo veri yükleyici |
+| `GET` | `/api/bilsoft/has-analysis` | Fark Modülü 1: Has Altın Bazlı Gerçek Kâr/Zarar Analizi |
+| `POST` | `/api/bilsoft/pos/lock-rate`, `/api/bilsoft/pos/checkout` | Fark Modülü 2: 60 sn Kur Kilitli Tezgah POS, hurda milyem takas, Zararına Satış Engeli ve Bilsoft fatura kesimi |
 | `Swagger UI` | `http://localhost:5050/swagger` | Geliştirme ortamı API dokümantasyonu |
 
 ---

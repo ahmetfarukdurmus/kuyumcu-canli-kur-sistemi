@@ -14,6 +14,8 @@ public class AppDbContext : DbContext
     public DbSet<MarginRule> MarginRules => Set<MarginRule>();
     public DbSet<CurrentRate> CurrentRates => Set<CurrentRate>();
     public DbSet<PriceHistory> PriceHistories => Set<PriceHistory>();
+    public DbSet<BilsoftStockRecord> BilsoftStocks => Set<BilsoftStockRecord>();
+    public DbSet<BilsoftInvoiceRecord> BilsoftInvoices => Set<BilsoftInvoiceRecord>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -60,6 +62,17 @@ public class AppDbContext : DbContext
                 .WithMany(m => m.PriceHistories)
                 .HasForeignKey(e => e.ItemId)
                 .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<BilsoftStockRecord>(entity =>
+        {
+            entity.HasIndex(e => e.Kod).IsUnique();
+        });
+
+        modelBuilder.Entity<BilsoftInvoiceRecord>(entity =>
+        {
+            entity.HasIndex(e => e.EvrakNo).IsUnique();
+            entity.HasIndex(e => e.FatTarih);
         });
     }
 }

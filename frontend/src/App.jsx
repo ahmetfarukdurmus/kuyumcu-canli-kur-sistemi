@@ -5,6 +5,8 @@ import VitrinPage from './pages/VitrinPage';
 import MarketTablePage from './pages/MarketTablePage';
 import HistoryChartPage from './pages/HistoryChartPage';
 import AdminPanelPage from './pages/AdminPanelPage';
+import HasBalancePage from './pages/HasBalancePage';
+import CounterPosPage from './pages/CounterPosPage';
 import { api } from './services/api';
 import { createRatesHubConnection } from './services/signalr';
 
@@ -251,6 +253,20 @@ export default function App() {
             rates={sortedRates}
             selectedCode={selectedHistoryCode}
             onSelectCode={setSelectedHistoryCode}
+          />
+        )}
+
+        {activeTab === 'has-balance' && (
+          <HasBalancePage
+            rates={sortedRates}
+            onNavigateToPos={() => setActiveTab('counter-pos')}
+          />
+        )}
+
+        {activeTab === 'counter-pos' && (
+          <CounterPosPage
+            rates={sortedRates}
+            onNavigateToAnalysis={() => setActiveTab('has-balance')}
           />
         )}
 

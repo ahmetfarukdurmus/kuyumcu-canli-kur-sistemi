@@ -1,0 +1,1410 @@
+using System.Globalization;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using KuyumcuKur.Api.Data;
+using KuyumcuKur.Api.Dtos;
+using KuyumcuKur.Api.Models;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Options;
+
+namespace KuyumcuKur.Api.Services;
+
+/// <summary>
+/// Bilsoft V4 Ön Muhasebe REST API (https://apiv4.bilsoft.com) istemcisi.
+/// - Bearer Token (/api/Auth/GirisYap + /api/Auth/GirisYapDonemGetir)
+/// - Stok (/api/Stok/getall, /api/Stok/add)
+/// - Cari (/api/CariKart/getall, /api/CariKart/add)
+/// - Fatura (/api/Fatura/GetListAll, /api/Fatura/Add)
+/// Firma VKN/Kullanıcı bilgileri henüz tanımlanmadıysa API anahtarını canlı doğrular ve
+/// PostgreSQL Bilsoft test/ayna tabloları üzerinden kesintisiz çalışır; firma bilgileri
+/// girildiği anda tüm işlemler doğrudan canlı Bilsoft V4 sunucusuna akar.
+/// </summary>
+public sealed class BilsoftApiService
+{
+    private const string PosLockCachePrefix = "bilsoft_pos_lock_";
+
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
+    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly RateCacheService _rateCacheService;
+    private readonly IMemoryCache _memoryCache;
+    private readonly ILogger<BilsoftApiService> _logger;
+    private readonly SemaphoreSlim _authLock = new(1, 1);
+
+    private readonly BilsoftOptions _options;
+    private string? _cachedToken;
+    private DateTime _tokenExpiresAtUtc = DateTime.MinValue;
+    private bool? _isApiKeyVerified;
+    private string _lastStatusMessage = "Bilsoft V4 bağlantısı başlatılıyor...";
+
+    public BilsoftApiService(
+        IHttpClientFactory httpClientFactory,
+        IServiceScopeFactory scopeFactory,
+        RateCacheService rateCacheService,
+        IMemoryCache memoryCache,
+        IOptions<BilsoftOptions> options,
+        ILogger<BilsoftApiService> logger)
+    {
+        _httpClientFactory = httpClientFactory;
+        _scopeFactory = scopeFactory;
+        _rateCacheService = rateCacheService;
+        _memoryCache = memoryCache;
+        _logger = logger;
+
+        var opt = options.Value;
+        _options = new BilsoftOptions
+        {
+            BaseUrl = string.IsNullOrWhiteSpace(opt.BaseUrl) ? "https://apiv4.bilsoft.com" : opt.BaseUrl.TrimEnd('/'),
+            ApiVersion = string.IsNullOrWhiteSpace(opt.ApiVersion) ? "V4" : opt.ApiVersion,
+            ApiKullaniciAdi = opt.ApiKullaniciAdi ?? string.Empty,
+            ApiSifre = opt.ApiSifre ?? string.Empty,
+            VergiNumarasi = opt.VergiNumarasi ?? string.Empty,
+            KullaniciAdi = opt.KullaniciAdi ?? string.Empty,
+            KullaniciSifre = opt.KullaniciSifre ?? string.Empty,
+            VeritabaniAd = opt.VeritabaniAd ?? string.Empty,
+            DonemYil = string.IsNullOrWhiteSpace(opt.DonemYil) ? DateTime.UtcNow.Year.ToString() : opt.DonemYil,
+            SubeAd = string.IsNullOrWhiteSpace(opt.SubeAd) ? "Merkez" : opt.SubeAd,
+            MacAdresi = string.IsNullOrWhiteSpace(opt.MacAdresi) ? "00-15-5D-01-02-03" : opt.MacAdresi
+        };
+    }
+
+    public bool HasCompanyCredentials =>
+        !string.IsNullOrWhiteSpace(_options.VergiNumarasi) &&
+        !string.IsNullOrWhiteSpace(_options.KullaniciAdi) &&
+        !string.IsNullOrWhiteSpace(_options.KullaniciSifre);
+
+    public async Task<BilsoftConnectionStatusDto> GetStatusAsync(CancellationToken cancellationToken = default)
+    {
+        if (HasCompanyCredentials)
+        {
+            await TryEnsureTokenAsync(cancellationToken);
+        }
+        else if (_isApiKeyVerified is null)
+        {
+            await VerifyApiKeyAgainstLiveBilsoftAsync(cancellationToken);
+        }
+
+        var isLive = !string.IsNullOrEmpty(_cachedToken) && DateTime.UtcNow < _tokenExpiresAtUtc;
+        int stockCount;
+        int invoiceCount;
+
+        if (isLive)
+        {
+            var liveStocks = await FetchLiveStocksFromBilsoftAsync(_cachedToken!, cancellationToken);
+            var liveInvoices = await FetchLiveInvoicesFromBilsoftAsync(_cachedToken!, cancellationToken);
+            stockCount = liveStocks?.Count ?? 0;
+            invoiceCount = liveInvoices?.Count ?? 0;
+        }
+        else
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            stockCount = await db.BilsoftStocks.CountAsync(cancellationToken);
+            invoiceCount = await db.BilsoftInvoices.CountAsync(cancellationToken);
+        }
+
+        return new BilsoftConnectionStatusDto
+        {
+            BaseUrl = _options.BaseUrl,
+            ApiVersion = _options.ApiVersion,
+            ApiKullaniciAdi = _options.ApiKullaniciAdi,
+            IsApiKeyVerified = _isApiKeyVerified == true || isLive,
+            IsLiveConnected = isLive,
+            HasCompanyCredentials = HasCompanyCredentials,
+            Mode = isLive
+                ? "BILSOFT_V4_LIVE"
+                : (_isApiKeyVerified == true ? "API_KEY_VERIFIED_LOCAL_MIRROR" : "LOCAL_MIRROR"),
+            StatusMessage = _lastStatusMessage,
+            TokenExpiresAtUtc = isLive ? _tokenExpiresAtUtc : null,
+            StockCount = stockCount,
+            InvoiceCount = invoiceCount
+        };
+    }
+
+    public async Task<BilsoftConnectionStatusDto> ConfigureCompanyCredentialsAsync(
+        BilsoftConfigureRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        await _authLock.WaitAsync(cancellationToken);
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(request.BaseUrl))
+                _options.BaseUrl = request.BaseUrl.Trim().TrimEnd('/');
+
+            _options.VergiNumarasi = request.VergiNumarasi?.Trim() ?? string.Empty;
+            _options.KullaniciAdi = request.KullaniciAdi?.Trim() ?? string.Empty;
+            _options.KullaniciSifre = request.KullaniciSifre?.Trim() ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(request.VeritabaniAd))
+                _options.VeritabaniAd = request.VeritabaniAd.Trim();
+            if (!string.IsNullOrWhiteSpace(request.DonemYil))
+                _options.DonemYil = request.DonemYil.Trim();
+            if (!string.IsNullOrWhiteSpace(request.SubeAd))
+                _options.SubeAd = request.SubeAd.Trim();
+
+            _cachedToken = null;
+            _tokenExpiresAtUtc = DateTime.MinValue;
+        }
+        finally
+        {
+            _authLock.Release();
+        }
+
+        if (HasCompanyCredentials)
+        {
+            await TryEnsureTokenAsync(cancellationToken);
+        }
+        else
+        {
+            await VerifyApiKeyAgainstLiveBilsoftAsync(cancellationToken);
+        }
+
+        return await GetStatusAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// BLS- API anahtarının Bilsoft V4 sunucusunda geçerli olduğunu doğrular.
+    /// </summary>
+    private async Task VerifyApiKeyAgainstLiveBilsoftAsync(CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(_options.ApiKullaniciAdi) || string.IsNullOrWhiteSpace(_options.ApiSifre))
+        {
+            _isApiKeyVerified = false;
+            _lastStatusMessage = "appsettings.json içinde Bilsoft API kullanıcı adı/şifre tanımlı değil.";
+            return;
+        }
+
+        try
+        {
+            var client = _httpClientFactory.CreateClient("BilsoftApi");
+            var probePayload = new
+            {
+                vergiNumarasi = "0000000000",
+                kullaniciAdi = "_probe_",
+                kullaniciSifre = "_probe_",
+                veritabaniAd = "probe",
+                donemYil = _options.DonemYil,
+                subeAd = _options.SubeAd,
+                apiKullaniciAdi = _options.ApiKullaniciAdi,
+                apiKullaniciSifre = _options.ApiSifre,
+                macAdresi = _options.MacAdresi
+            };
+
+            using var content = new StringContent(JsonSerializer.Serialize(probePayload), Encoding.UTF8, "application/json");
+            using var resp = await client.PostAsync($"{_options.BaseUrl}/api/Auth/GirisYap", content, cancellationToken);
+            var raw = await resp.Content.ReadAsStringAsync(cancellationToken);
+
+            // Bilsoft V4 önce API anahtarını doğrular; geçersizse AuthManagerWrongApiUsernameOrPassword döner.
+            // Geçerliyse firma kullanıcı kontrolüne geçer (AuthManagerWrongUsernameOrPassword).
+            if (raw.Contains("AuthManagerWrongApiUsernameOrPassword", StringComparison.OrdinalIgnoreCase))
+            {
+                _isApiKeyVerified = false;
+                _lastStatusMessage = "Bilsoft V4 API kullanıcı adı veya şifresi sunucu tarafından reddedildi.";
+            }
+            else if (raw.Contains("AuthManagerWrongUsernameOrPassword", StringComparison.OrdinalIgnoreCase) || resp.IsSuccessStatusCode)
+            {
+                _isApiKeyVerified = true;
+                _lastStatusMessage =
+                    $"Bilsoft V4 API anahtarı ({_options.ApiKullaniciAdi}) {_options.BaseUrl} üzerinde doğrulandı. Firma VKN/Kullanıcı bilgisi girilene kadar yerel PostgreSQL Bilsoft ayna deposu aktif.";
+            }
+            else
+            {
+                _isApiKeyVerified = false;
+                _lastStatusMessage = $"Bilsoft V4 yanıtı: HTTP {(int)resp.StatusCode}";
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Bilsoft V4 API key probe failed.");
+            _isApiKeyVerified = false;
+            _lastStatusMessage = "Bilsoft V4 sunucusuna şu an ulaşılamıyor; yerel PostgreSQL ayna deposu aktif.";
+        }
+    }
+
+    /// <summary>
+    /// Bilsoft V4 /api/Auth/GirisYapDonemGetir + /api/Auth/GirisYap ile Bearer Token alır.
+    /// </summary>
+    private async Task<string?> TryEnsureTokenAsync(CancellationToken cancellationToken)
+    {
+        if (!HasCompanyCredentials)
+            return null;
+
+        if (!string.IsNullOrEmpty(_cachedToken) && DateTime.UtcNow.AddMinutes(2) < _tokenExpiresAtUtc)
+            return _cachedToken;
+
+        await _authLock.WaitAsync(cancellationToken);
+        try
+        {
+            if (!string.IsNullOrEmpty(_cachedToken) && DateTime.UtcNow.AddMinutes(2) < _tokenExpiresAtUtc)
+                return _cachedToken;
+
+            var client = _httpClientFactory.CreateClient("BilsoftApi");
+
+            // VeritabaniAd boşsa önce GirisYapDonemGetir ile firmanın veritabanı/dönem bilgisini otomatik çek
+            if (string.IsNullOrWhiteSpace(_options.VeritabaniAd))
+            {
+                var donemReq = new
+                {
+                    vergiNumarasi = _options.VergiNumarasi,
+                    kullaniciAdi = _options.KullaniciAdi,
+                    kullaniciSifre = _options.KullaniciSifre,
+                    macAdresi = _options.MacAdresi
+                };
+                using var donemContent = new StringContent(JsonSerializer.Serialize(donemReq), Encoding.UTF8, "application/json");
+                using var donemResp = await client.PostAsync($"{_options.BaseUrl}/api/Auth/GirisYapDonemGetir", donemContent, cancellationToken);
+                var donemBody = await donemResp.Content.ReadAsStringAsync(cancellationToken);
+
+                if (donemResp.IsSuccessStatusCode && !string.IsNullOrWhiteSpace(donemBody))
+                {
+                    TryExtractDonemInfo(donemBody);
+                }
+            }
+
+            var loginReq = new
+            {
+                vergiNumarasi = _options.VergiNumarasi,
+                kullaniciAdi = _options.KullaniciAdi,
+                kullaniciSifre = _options.KullaniciSifre,
+                veritabaniAd = _options.VeritabaniAd,
+                donemYil = _options.DonemYil,
+                subeAd = _options.SubeAd,
+                apiKullaniciAdi = _options.ApiKullaniciAdi,
+                apiKullaniciSifre = _options.ApiSifre,
+                macAdresi = _options.MacAdresi
+            };
+
+            using var loginContent = new StringContent(JsonSerializer.Serialize(loginReq), Encoding.UTF8, "application/json");
+            using var loginResp = await client.PostAsync($"{_options.BaseUrl}/api/Auth/GirisYap", loginContent, cancellationToken);
+            var loginBody = await loginResp.Content.ReadAsStringAsync(cancellationToken);
+
+            if (!loginResp.IsSuccessStatusCode)
+            {
+                _lastStatusMessage = ExtractBilsoftMessage(loginBody) ?? $"Bilsoft V4 giriş başarısız (HTTP {(int)loginResp.StatusCode})";
+                _logger.LogWarning("Bilsoft V4 GirisYap failed: {Message}", _lastStatusMessage);
+                return null;
+            }
+
+            var token = ExtractTokenFromLoginResponse(loginBody, out var expiresAtUtc);
+            if (!string.IsNullOrWhiteSpace(token))
+            {
+                _cachedToken = token;
+                _tokenExpiresAtUtc = expiresAtUtc ?? DateTime.UtcNow.AddHours(6);
+                _isApiKeyVerified = true;
+                _lastStatusMessage = $"Bilsoft V4 Canlı Bağlı ({_options.BaseUrl} • VKN: {_options.VergiNumarasi})";
+                _logger.LogInformation("Authenticated with Bilsoft V4 successfully.");
+                return _cachedToken;
+            }
+
+            _lastStatusMessage = ExtractBilsoftMessage(loginBody) ?? "Bilsoft V4 token yanıtı ayrıştırılamadı.";
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Bilsoft V4 authentication error.");
+            _lastStatusMessage = $"Bilsoft V4 bağlantı hatası: {ex.Message}";
+            return null;
+        }
+        finally
+        {
+            _authLock.Release();
+        }
+    }
+
+    public async Task<List<BilsoftStockDto>> GetStocksAsync(CancellationToken cancellationToken = default)
+    {
+        var token = await TryEnsureTokenAsync(cancellationToken);
+        if (!string.IsNullOrEmpty(token))
+        {
+            var liveStocks = await FetchLiveStocksFromBilsoftAsync(token, cancellationToken);
+            if (liveStocks is not null)
+                return liveStocks;
+        }
+
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var rows = await db.BilsoftStocks
+            .AsNoTracking()
+            .OrderBy(s => s.Id)
+            .ToListAsync(cancellationToken);
+
+        return rows.Select(MapStockDto).ToList();
+    }
+
+    public async Task<List<BilsoftInvoiceDto>> GetInvoicesAsync(CancellationToken cancellationToken = default)
+    {
+        var token = await TryEnsureTokenAsync(cancellationToken);
+        List<BilsoftInvoiceDto> invoices;
+
+        if (!string.IsNullOrEmpty(token))
+        {
+            var liveInvoices = await FetchLiveInvoicesFromBilsoftAsync(token, cancellationToken);
+            if (liveInvoices is not null)
+            {
+                invoices = liveInvoices;
+            }
+            else
+            {
+                invoices = await LoadLocalInvoicesAsync(cancellationToken);
+            }
+        }
+        else
+        {
+            invoices = await LoadLocalInvoicesAsync(cancellationToken);
+        }
+
+        await EnrichInvoicesWithHasRatesAsync(invoices, cancellationToken);
+        return invoices.OrderByDescending(i => i.FatTarih).ThenByDescending(i => i.Id).ToList();
+    }
+
+    /// <summary>
+    /// Tek tıkla 6 kuyumcu stoğu + geçmiş tarihli alış/satış faturalarını oluşturur.
+    /// Canlı Bilsoft V4 bağlıysa doğrudan /api/Stok/add ve /api/Fatura/Add uçlarına gönderir,
+    /// aynı zamanda yerel ayna tabloya kaydeder.
+    /// </summary>
+    public async Task<SeedDemoResultDto> SeedDemoDataAsync(CancellationToken cancellationToken = default)
+    {
+        await _rateCacheService.EnsureLoadedAsync(cancellationToken);
+        var hasRate = _rateCacheService.GetRateByCode("HAS");
+        var liveHasSell = hasRate?.FinalSell > 0m ? hasRate.FinalSell : 6133.00m;
+        var liveHasBuy = hasRate?.FinalBuy > 0m ? hasRate.FinalBuy : 6079.00m;
+
+        var token = await TryEnsureTokenAsync(cancellationToken);
+        bool liveConnected = !string.IsNullOrEmpty(token);
+
+        var demoStocks = new List<BilsoftStockRecord>
+        {
+            new()
+            {
+                Kod = "KYM-22BLZ",
+                Ad = "22 Ayar Adana Burma Bilezik (20 gr)",
+                Grup = "Bilezik & 22 Ayar",
+                AFiyat = Math.Round(liveHasBuy * 0.916m * 20m, 2),
+                SFiyat = Math.Round(liveHasSell * 0.916m * 20m * 1.045m, 2),
+                Birim = "ADET",
+                KdvOran = "0",
+                Barkod = "8690022000011",
+                Milyem = 0.916m,
+                GramAgirlik = 20m,
+                Aciklama = "22 Ayar (0.916 milyem) 20 gr burma bilezik"
+            },
+            new()
+            {
+                Kod = "KYM-CEYREK",
+                Ad = "Çeyrek Altın (Yeni Tarihli)",
+                Grup = "Sarrafiye",
+                AFiyat = Math.Round(liveHasBuy * 1.6065m, 2),
+                SFiyat = Math.Round(liveHasSell * 1.665m, 2),
+                Birim = "ADET",
+                KdvOran = "0",
+                Barkod = "8690022000028",
+                Milyem = 0.916m,
+                GramAgirlik = 1.75m,
+                Aciklama = "Darphane yeni tarihli çeyrek ziynet"
+            },
+            new()
+            {
+                Kod = "KYM-14YZK",
+                Ad = "14 Ayar İtalyan Tasarım Yüzük (4,5 gr)",
+                Grup = "14 Ayar Takı",
+                AFiyat = Math.Round(liveHasBuy * 0.585m * 4.5m * 1.08m, 2),
+                SFiyat = Math.Round(liveHasSell * 0.585m * 4.5m * 1.24m, 2),
+                Birim = "ADET",
+                KdvOran = "20",
+                Barkod = "8690014000035",
+                Milyem = 0.585m,
+                GramAgirlik = 4.5m,
+                Aciklama = "14 Ayar (0.585 milyem) özel işçilikli yüzük"
+            },
+            new()
+            {
+                Kod = "KYM-24GR",
+                Ad = "24 Ayar Külçe Gram Altın (1 gr)",
+                Grup = "Has & Gram Altın",
+                AFiyat = Math.Round(liveHasBuy * 0.995m, 2),
+                SFiyat = Math.Round(liveHasSell * 1.010m, 2),
+                Birim = "GR",
+                KdvOran = "0",
+                Barkod = "8690024000042",
+                Milyem = 0.995m,
+                GramAgirlik = 1m,
+                Aciklama = "995/1000 sertifikalı 1 gram külçe altın"
+            },
+            new()
+            {
+                Kod = "KYM-18KLY",
+                Ad = "18 Ayar Halat Zincir Kolye (12 gr)",
+                Grup = "18 Ayar Takı",
+                AFiyat = Math.Round(liveHasBuy * 0.750m * 12m * 1.06m, 2),
+                SFiyat = Math.Round(liveHasSell * 0.750m * 12m * 1.18m, 2),
+                Birim = "ADET",
+                KdvOran = "20",
+                Barkod = "8690018000059",
+                Milyem = 0.750m,
+                GramAgirlik = 12m,
+                Aciklama = "18 Ayar (0.750 milyem) 12 gr kolye"
+            },
+            new()
+            {
+                Kod = "KYM-ATA",
+                Ad = "Cumhuriyet (Ata) Altın",
+                Grup = "Sarrafiye",
+                AFiyat = Math.Round(liveHasBuy * 6.615m, 2),
+                SFiyat = Math.Round(liveHasSell * 6.760m, 2),
+                Birim = "ADET",
+                KdvOran = "0",
+                Barkod = "8690022000066",
+                Milyem = 0.916m,
+                GramAgirlik = 7.216m,
+                Aciklama = "Darphane Ata Cumhuriyet altını"
+            }
+        };
+
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+
+        int stocksCreated = 0;
+        HashSet<string> existingCodes;
+        if (liveConnected)
+        {
+            var liveStocks = await FetchLiveStocksFromBilsoftAsync(token!, cancellationToken) ?? new List<BilsoftStockDto>();
+            existingCodes = liveStocks.Select(s => s.Kod).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+        else
+        {
+            existingCodes = (await db.BilsoftStocks.Select(s => s.Kod).ToListAsync(cancellationToken))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+
+        var localStockCodes = (await db.BilsoftStocks.Select(s => s.Kod).ToListAsync(cancellationToken))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var stock in demoStocks)
+        {
+            if (existingCodes.Contains(stock.Kod))
+                continue;
+
+            if (liveConnected)
+            {
+                var externalId = await PostStockToLiveBilsoftAsync(token!, stock, cancellationToken);
+                stock.ExternalId = externalId;
+                stock.SyncedToBilsoft = externalId.HasValue;
+                if (externalId.HasValue) stocksCreated++;
+            }
+            else
+            {
+                stocksCreated++;
+            }
+
+            if (!localStockCodes.Contains(stock.Kod))
+            {
+                db.BilsoftStocks.Add(stock);
+            }
+        }
+
+        // Geçmiş tarihli gerçekçi alış & satış faturaları (TL'de kâr görünürken kur artışıyla has sermaye farkını net gösterir)
+        var now = DateTime.UtcNow;
+        var hasHistory = await GetHasPriceHistoryAsync(db, cancellationToken);
+
+        decimal LookupHasRate(DateTime dateUtc, decimal fallbackFactor)
+        {
+            if (hasHistory.Count > 0)
+            {
+                var nearest = hasHistory.MinBy(p => Math.Abs((p.RecordedAt - dateUtc).TotalMinutes));
+                if (nearest is not null && nearest.FinalSell > 0m)
+                    return nearest.FinalSell;
+            }
+            return Math.Round(liveHasSell * fallbackFactor, 2);
+        }
+
+        var d52 = now.AddDays(-52);
+        var d44 = now.AddDays(-44);
+        var d35 = now.AddDays(-35);
+        var d14 = now.AddDays(-14);
+        var d9  = now.AddDays(-9);
+        var d5  = now.AddDays(-5);
+        var d2  = now.AddDays(-2);
+        var d1  = now.AddHours(-12);
+
+        // Gerçekçi 2 aylık kur yükselişi (~%9-10 Has Altın artışı):
+        // Alışlar daha düşük Has kurundan (130 gr Has ≈ 733.000 ₺),
+        // Satışlar yüksek Has kurundan (127.6 gr Has ≈ 782.000 ₺)
+        // -> Nominal TL'de ~+48.000 ₺ kâr görünürken, sermaye Has bazında -2,40 gr erir!
+        var r52 = Math.Round(liveHasSell * 0.892m, 2);
+        var r44 = Math.Round(liveHasSell * 0.905m, 2);
+        var r35 = Math.Round(liveHasSell * 0.918m, 2);
+        var r14 = LookupHasRate(d14, 0.972m);
+        var r9  = LookupHasRate(d9,  0.980m);
+        var r5  = LookupHasRate(d5,  0.988m);
+        var r2  = LookupHasRate(d2,  0.996m);
+        var r1  = liveHasSell;
+
+        var demoInvoices = new List<BilsoftInvoiceRecord>
+        {
+            BuildSeedInvoice("ALS-2026-001", "ALIS",  "Kapalıçarşı Toptan Kuyumculuk A.Ş.", d52, Math.Round(r52 * 50.00m, 2), r52, "Havale / EFT", "50 gr Has karşılığı 22 ayar bilezik toptan alımı"),
+            BuildSeedInvoice("ALS-2026-002", "ALIS",  "İstanbul Rafineri Kıymetli Madenler", d44, Math.Round(r44 * 45.00m, 2), r44, "Havale / EFT", "45 gr Has karşılığı çeyrek ve gram altın stok alımı"),
+            BuildSeedInvoice("ALS-2026-003", "ALIS",  "Anadolu Ziynet Toptan Ticaret",       d35, Math.Round(r35 * 35.00m, 2), r35, "Havale / EFT", "35 gr Has karşılığı 14 ve 18 ayar takı grubu alımı"),
+            BuildSeedInvoice("STS-2026-001", "SATIS", "Mehmet Yılmaz (Düğün Seti)",          d14, Math.Round(r14 * 34.20m, 2), r14, "Nakit",        "2 adet 22 ayar burma bilezik + 4 adet çeyrek satış"),
+            BuildSeedInvoice("STS-2026-002", "SATIS", "Ayşe Demir",                          d9,  Math.Round(r9  * 28.50m, 2), r9,  "Kredi Kartı",  "18 ayar halat kolye + 14 ayar yüzük + 3 çeyrek (POS)"),
+            BuildSeedInvoice("STS-2026-003", "SATIS", "Kaya Ailesi Perakende Satış",         d5,  Math.Round(r5  * 36.10m, 2), r5,  "Havale / EFT", "5 adet Cumhuriyet (Ata) altın + 22 ayar bilezik"),
+            BuildSeedInvoice("STS-2026-004", "SATIS", "Zeynep Arslan",                       d2,  Math.Round(r2  * 18.80m, 2), r2,  "Nakit",        "22 ayar burma bilezik (20 gr) peşin satış"),
+            BuildSeedInvoice("STS-2026-005", "SATIS", "Hakan Çelik",                         d1,  Math.Round(r1  * 10.00m, 2), r1,  "Kredi Kartı",  "10 adet 24 ayar 1 gr külçe altın satışı")
+        };
+
+        int invoicesCreated = 0;
+        HashSet<string> existingEvrakNos;
+        if (liveConnected)
+        {
+            var liveInvs = await FetchLiveInvoicesFromBilsoftAsync(token!, cancellationToken) ?? new List<BilsoftInvoiceDto>();
+            existingEvrakNos = liveInvs.Select(i => i.EvrakNo).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+        else
+        {
+            existingEvrakNos = (await db.BilsoftInvoices.Select(i => i.EvrakNo).ToListAsync(cancellationToken))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+
+        var localEvrakNos = (await db.BilsoftInvoices.Select(i => i.EvrakNo).ToListAsync(cancellationToken))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var inv in demoInvoices)
+        {
+            if (existingEvrakNos.Contains(inv.EvrakNo))
+                continue;
+
+            if (liveConnected)
+            {
+                var externalId = await PostInvoiceToLiveBilsoftAsync(token!, inv, cancellationToken);
+                inv.ExternalId = externalId;
+                inv.SyncedToBilsoft = externalId.HasValue;
+                if (externalId.HasValue) invoicesCreated++;
+            }
+            else
+            {
+                invoicesCreated++;
+            }
+
+            if (!localEvrakNos.Contains(inv.EvrakNo))
+            {
+                db.BilsoftInvoices.Add(inv);
+            }
+        }
+
+        await db.SaveChangesAsync(cancellationToken);
+
+        return new SeedDemoResultDto
+        {
+            Success = true,
+            SyncedToLiveBilsoft = liveConnected,
+            StocksCreated = stocksCreated,
+            InvoicesCreated = invoicesCreated,
+            Message = liveConnected
+                ? $"{stocksCreated} stok ve {invoicesCreated} örnek fatura doğrudan canlı Bilsoft V4 API'ye gönderildi."
+                : $"{stocksCreated} örnek kuyumcu stoğu ve {invoicesCreated} geçmiş tarihli alış/satış faturası yerel Bilsoft ayna deposuna yüklendi."
+        };
+    }
+
+    /// <summary>
+    /// FARK MODÜLÜ 1: Has Altın Bazlı Gerçek Kâr / Zarar Analizi.
+    /// Her faturayı işlem tarihindeki Has Altın kuruna bölerek nominal TL kârı ile gerçek Has sermaye değişimini kıyaslar.
+    /// </summary>
+    public async Task<HasProfitLossAnalysisDto> GetHasProfitLossAnalysisAsync(CancellationToken cancellationToken = default)
+    {
+        await _rateCacheService.EnsureLoadedAsync(cancellationToken);
+        var status = await GetStatusAsync(cancellationToken);
+        var invoices = await GetInvoicesAsync(cancellationToken);
+
+        var liveHas = _rateCacheService.GetRateByCode("HAS");
+        var currentHasSell = liveHas?.FinalSell > 0m ? liveHas.FinalSell : 6133.00m;
+        var currentHasBuy = liveHas?.FinalBuy > 0m ? liveHas.FinalBuy : 6079.00m;
+
+        var purchases = invoices.Where(i => i.FaturaTuru.Equals("ALIS", StringComparison.OrdinalIgnoreCase)).ToList();
+        var sales = invoices.Where(i => !i.FaturaTuru.Equals("ALIS", StringComparison.OrdinalIgnoreCase)).ToList();
+
+        var totalPurchaseTl = purchases.Sum(i => i.GToplam);
+        var totalSalesTl = sales.Sum(i => i.GToplam);
+        var netTlProfit = Math.Round(totalSalesTl - totalPurchaseTl, 2);
+
+        var totalPurchaseHas = Math.Round(purchases.Sum(i => i.HasEquivalentGrams), 3);
+        var totalSalesHas = Math.Round(sales.Sum(i => i.HasEquivalentGrams), 3);
+        var netHasGrams = Math.Round(totalSalesHas - totalPurchaseHas, 3);
+
+        var netHasValueTodayTl = Math.Round(netHasGrams * currentHasSell, 2);
+        var nominalVsRealGapTl = Math.Round(netTlProfit - netHasValueTodayTl, 2);
+        var isEroding = netHasGrams < 0m;
+
+        var trCulture = CultureInfo.GetCultureInfo("tr-TR");
+        string headline;
+        string detail;
+
+        if (invoices.Count == 0)
+        {
+            headline = "Henüz analiz edilecek alış/satış faturası bulunmuyor.";
+            detail = "Bilsoft hesabınız boşsa yukarıdaki 'Demo Verisi Yükle' butonuyla örnek kuyumcu stok ve faturalarını tek tıkla oluşturabilirsiniz.";
+        }
+        else if (netTlProfit > 0m && netHasGrams < 0m)
+        {
+            headline = $"TL'de +{netTlProfit.ToString("N0", trCulture)} ₺ kârdasınız ama kur artışı nedeniyle sermayeniz has bazında {netHasGrams.ToString("N2", trCulture)} gr eridi!";
+            detail = $"Nominal TL bilançosu kâr gösterse de, sattığınız altını bugünkü Has Altın kuru ({currentHasSell.ToString("N2", trCulture)} ₺/gr) ile yerine koymak için {Math.Abs(netHasValueTodayTl).ToString("N0", trCulture)} ₺ ek sermaye gerekiyor.";
+        }
+        else if (netHasGrams >= 0m)
+        {
+            headline = $"Gerçek sermayeniz has altın bazında +{netHasGrams.ToString("N2", trCulture)} gr büyüdü (TL Kârı: {(netTlProfit >= 0 ? "+" : "")}{netTlProfit.ToString("N0", trCulture)} ₺).";
+            detail = $"Alış ve satış faturalarınızın işlem tarihlerindeki Has Altın karşılıklarına göre bugünkü güncel değerle +{netHasValueTodayTl.ToString("N0", trCulture)} ₺ reel altın sermaye artışı sağladınız.";
+        }
+        else
+        {
+            headline = $"Hem TL ({netTlProfit.ToString("N0", trCulture)} ₺) hem Has Altın ({netHasGrams.ToString("N2", trCulture)} gr) bazında açık görünüyor.";
+            detail = "Stok alım tutarlarınız mevcut satış faturalarınızın üzerinde; kalan fiziksel stoklar satıldıkça has dengesi pozitife dönecektir.";
+        }
+
+        return new HasProfitLossAnalysisDto
+        {
+            Connection = status,
+            CurrentHasSellRate = currentHasSell,
+            CurrentHasBuyRate = currentHasBuy,
+            PurchaseCount = purchases.Count,
+            SalesCount = sales.Count,
+            TotalPurchaseTl = Math.Round(totalPurchaseTl, 2),
+            TotalSalesTl = Math.Round(totalSalesTl, 2),
+            NetTlProfit = netTlProfit,
+            TotalPurchaseHasGrams = totalPurchaseHas,
+            TotalSalesHasGrams = totalSalesHas,
+            NetHasGrams = netHasGrams,
+            NetHasValueTodayTl = netHasValueTodayTl,
+            NominalVsRealGapTl = nominalVsRealGapTl,
+            IsCapitalEroding = isEroding,
+            HeadlineMessage = headline,
+            DetailMessage = detail,
+            Invoices = invoices
+        };
+    }
+
+    /// <summary>
+    /// FARK MODÜLÜ 2: Tezgah pazarlığı için anlık canlı kurları 60 saniye boyunca kilitler.
+    /// </summary>
+    public async Task<PosRateLockDto> CreatePosRateLockAsync(CancellationToken cancellationToken = default)
+    {
+        await _rateCacheService.EnsureLoadedAsync(cancellationToken);
+
+        var has = _rateCacheService.GetRateByCode("HAS");
+        var gram = _rateCacheService.GetRateByCode("GRAM_ALTIN");
+        var ayar22 = _rateCacheService.GetRateByCode("AYAR_22");
+        var ceyrek = _rateCacheService.GetRateByCode("CEYREK_YENI");
+
+        var now = DateTime.UtcNow;
+        var lockDto = new PosRateLockDto
+        {
+            LockId = Guid.NewGuid().ToString("N")[..12].ToUpperInvariant(),
+            LockedAtUtc = now,
+            ExpiresAtUtc = now.AddSeconds(60),
+            DurationSeconds = 60,
+            HasBuy = has?.FinalBuy ?? 6079m,
+            HasSell = has?.FinalSell ?? 6133m,
+            GramBuy = gram?.FinalBuy ?? 6061m,
+            GramSell = gram?.FinalSell ?? 6192m,
+            Ayar22Buy = ayar22?.FinalBuy ?? 5539m,
+            Ayar22Sell = ayar22?.FinalSell ?? 5975m,
+            CeyrekSell = ceyrek?.FinalSell ?? 10200m
+        };
+
+        _memoryCache.Set($"{PosLockCachePrefix}{lockDto.LockId}", lockDto, TimeSpan.FromSeconds(75));
+        return lockDto;
+    }
+
+    /// <summary>
+    /// FARK MODÜLÜ 2: 60 sn kur kilitli tezgah satışı + hurda bozum + POS komisyonu +
+    /// Zararına Satış Engeli kontrolü + Bilsoft satış faturası kesimi.
+    /// </summary>
+    public async Task<PosCheckoutResponseDto> ExecutePosCheckoutAsync(
+        PosCheckoutRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        await _rateCacheService.EnsureLoadedAsync(cancellationToken);
+
+        decimal hasBuy;
+        decimal hasSell;
+
+        if (!string.IsNullOrWhiteSpace(request.LockId) &&
+            _memoryCache.TryGetValue<PosRateLockDto>($"{PosLockCachePrefix}{request.LockId.Trim().ToUpperInvariant()}", out var locked) &&
+            locked is not null)
+        {
+            if (DateTime.UtcNow > locked.ExpiresAtUtc.AddSeconds(3))
+            {
+                return new PosCheckoutResponseDto
+                {
+                    Success = false,
+                    BlockedByLossGuard = false,
+                    Message = "60 saniyelik kur kilidinin süresi doldu! Lütfen yeni kur kilidi alıp tekrar deneyin."
+                };
+            }
+
+            hasBuy = locked.HasBuy;
+            hasSell = locked.HasSell;
+        }
+        else
+        {
+            var liveHas = _rateCacheService.GetRateByCode("HAS");
+            hasBuy = liveHas?.FinalBuy ?? 6079m;
+            hasSell = liveHas?.FinalSell ?? 6133m;
+        }
+
+        // 1. Satılan ürünün saf Has Altın maliyeti
+        var pureGoldSold = Math.Round(request.Grams * request.PurityMilyem, 4);
+        var productGoldCostTl = Math.Round(pureGoldSold * hasSell, 2);
+
+        var calculatedGross = Math.Max(0m, Math.Round(productGoldCostTl + request.LaborFeeTl - request.DiscountTl, 2));
+        var grossSalePriceTl = request.OverrideSalePriceTl.HasValue && request.OverrideSalePriceTl.Value > 0m
+            ? Math.Round(request.OverrideSalePriceTl.Value, 2)
+            : calculatedGross;
+
+        // 2. Müşterinin getirdiği hurda altın bozumu (22 ayar 0.916, 18 ayar 0.750, 14 ayar 0.585 vb.)
+        var validScraps = (request.ScrapLines ?? new List<PosScrapGoldLineDto>())
+            .Where(l => l.Grams > 0m && l.Milyem > 0m)
+            .ToList();
+
+        var scrapPureHasGrams = Math.Round(validScraps.Sum(l => l.Grams * l.Milyem), 4);
+        var scrapDeductionTl = Math.Round(scrapPureHasGrams * hasBuy, 2);
+
+        // 3. Ödeme tipi ve POS komisyonu
+        var baseCollectible = Math.Max(0m, grossSalePriceTl - scrapDeductionTl);
+        var posCommissionRate = request.PaymentMethod.StartsWith("KART", StringComparison.OrdinalIgnoreCase)
+            ? request.PosCommissionPercent
+            : 0m;
+        var posCommissionTl = Math.Round(baseCollectible * (posCommissionRate / 100m), 2);
+        var netCollectibleTl = Math.Round(baseCollectible, 2);
+
+        // Kuyumcunun eline net geçen değer (ürün satış fiyatı - POS banka komisyon kesintisi)
+        var effectiveNetRevenueTl = grossSalePriceTl - posCommissionTl;
+        var minimumAllowedSaleTl = Math.Round(productGoldCostTl * (1m + request.MinMarginPercent / 100m), 2);
+        var netProfitTl = Math.Round(effectiveNetRevenueTl - productGoldCostTl, 2);
+        var netProfitHasGrams = hasSell > 0m ? Math.Round(netProfitTl / hasSell, 3) : 0m;
+
+        // 4. ZARARINA SATIŞ ENGELİ
+        if (effectiveNetRevenueTl < minimumAllowedSaleTl)
+        {
+            var shortage = Math.Round(minimumAllowedSaleTl - effectiveNetRevenueTl, 2);
+            return new PosCheckoutResponseDto
+            {
+                Success = false,
+                BlockedByLossGuard = true,
+                Message = $"ZARARINA SATIŞ ENGELİ: POS komisyonu düşüldükten sonraki net satış ({effectiveNetRevenueTl:N2} ₺), minimum %{request.MinMarginPercent:N1} marjlı taban fiyatın ({minimumAllowedSaleTl:N2} ₺) {shortage:N2} ₺ altında kalıyor!",
+                UsedHasSellRate = hasSell,
+                UsedHasBuyRate = hasBuy,
+                PureGoldGramsSold = pureGoldSold,
+                ProductGoldCostTl = productGoldCostTl,
+                MinimumAllowedSaleTl = minimumAllowedSaleTl,
+                GrossSalePriceTl = grossSalePriceTl,
+                ScrapTotalPureHasGrams = scrapPureHasGrams,
+                ScrapDeductionTl = scrapDeductionTl,
+                PosCommissionTl = posCommissionTl,
+                NetCollectibleTl = netCollectibleTl,
+                NetProfitTl = netProfitTl,
+                NetProfitHasGrams = netProfitHasGrams
+            };
+        }
+
+        // 5. Bilsoft Satış Faturası oluştur
+        var paymentLabel = request.PaymentMethod.ToUpperInvariant() switch
+        {
+            "HAVALE" => "Havale / EFT",
+            "KART_TEK" => $"Kredi Kartı Tek Çekim (%{posCommissionRate:0.##} POS)",
+            "KART_TAKSIT" => $"Kredi Kartı Taksitli (%{posCommissionRate:0.##} POS)",
+            _ => "Nakit"
+        };
+
+        var scrapSummary = validScraps.Count > 0
+            ? $" | Hurda Takas: {scrapPureHasGrams:N3} gr Has (-{scrapDeductionTl:N2} ₺)"
+            : string.Empty;
+
+        var evrakNo = $"TZG-{DateTime.UtcNow.AddHours(3):yyyyMMdd-HHmmss}";
+        var invoiceRecord = new BilsoftInvoiceRecord
+        {
+            EvrakNo = evrakNo,
+            FaturaTuru = "SATIS",
+            Unvan = string.IsNullOrWhiteSpace(request.CustomerName) ? "Perakende Müşteri" : request.CustomerName.Trim(),
+            FatTarih = DateTime.UtcNow,
+            Toplam = grossSalePriceTl,
+            Kdv = 0m,
+            GToplam = grossSalePriceTl,
+            Maliyet = productGoldCostTl,
+            OdemeSekli = paymentLabel,
+            ParaBirimi = "TL",
+            Aciklama = $"{request.ProductName} ({request.Grams:N2} gr • {request.PurityMilyem:0.000} milyem • İşçilik: {request.LaborFeeTl:N2} ₺){scrapSummary} | Kilitli Has: {hasSell:N2} ₺",
+            HasRateAtDate = hasSell
+        };
+
+        var token = await TryEnsureTokenAsync(cancellationToken);
+        bool syncedLive = false;
+        if (!string.IsNullOrEmpty(token))
+        {
+            var externalId = await PostInvoiceToLiveBilsoftAsync(token, invoiceRecord, cancellationToken);
+            if (externalId.HasValue)
+            {
+                invoiceRecord.ExternalId = externalId;
+                invoiceRecord.SyncedToBilsoft = true;
+                syncedLive = true;
+            }
+        }
+
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        db.BilsoftInvoices.Add(invoiceRecord);
+        await db.SaveChangesAsync(cancellationToken);
+
+        var createdDto = MapInvoiceDto(invoiceRecord);
+        createdDto.HasRateAtDate = hasSell;
+        createdDto.HasEquivalentGrams = hasSell > 0m ? Math.Round(createdDto.GToplam / hasSell, 3) : 0m;
+        createdDto.SignedTl = createdDto.GToplam;
+        createdDto.SignedHasGrams = createdDto.HasEquivalentGrams;
+
+        return new PosCheckoutResponseDto
+        {
+            Success = true,
+            BlockedByLossGuard = false,
+            Message = syncedLive
+                ? $"Satış onaylandı ve {evrakNo} evrak numarasıyla canlı Bilsoft V4 hesabına işlendi."
+                : $"Satış onaylandı ve {evrakNo} evrak numarasıyla Bilsoft ayna muhasebe defterine işlendi.",
+            EvrakNo = evrakNo,
+            SyncedToLiveBilsoft = syncedLive,
+            UsedHasSellRate = hasSell,
+            UsedHasBuyRate = hasBuy,
+            PureGoldGramsSold = pureGoldSold,
+            ProductGoldCostTl = productGoldCostTl,
+            MinimumAllowedSaleTl = minimumAllowedSaleTl,
+            GrossSalePriceTl = grossSalePriceTl,
+            ScrapTotalPureHasGrams = scrapPureHasGrams,
+            ScrapDeductionTl = scrapDeductionTl,
+            PosCommissionTl = posCommissionTl,
+            NetCollectibleTl = netCollectibleTl,
+            NetProfitTl = netProfitTl,
+            NetProfitHasGrams = netProfitHasGrams,
+            CreatedInvoice = createdDto
+        };
+    }
+
+    // ==================== BILSOFT V4 LIVE HTTP HELPERS ====================
+
+    private async Task<List<BilsoftStockDto>?> FetchLiveStocksFromBilsoftAsync(string token, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var client = CreateAuthorizedClient(token);
+            using var content = new StringContent("{}", Encoding.UTF8, "application/json");
+            using var resp = await client.PostAsync($"{_options.BaseUrl}/api/Stok/getall", content, cancellationToken);
+            if (!resp.IsSuccessStatusCode) return null;
+
+            var body = await resp.Content.ReadAsStringAsync(cancellationToken);
+            using var doc = JsonDocument.Parse(body);
+            if (!TryGetDataArray(doc.RootElement, out var arr)) return null;
+
+            var list = new List<BilsoftStockDto>();
+            foreach (var el in arr.EnumerateArray())
+            {
+                list.Add(new BilsoftStockDto
+                {
+                    Id = ReadInt(el, "id"),
+                    Kod = ReadString(el, "kod"),
+                    Ad = ReadString(el, "ad"),
+                    Grup = ReadString(el, "grup", "Kuyumculuk"),
+                    AFiyat = ReadDecimal(el, "aFiyat"),
+                    SFiyat = ReadDecimal(el, "sFiyat"),
+                    Birim = ReadString(el, "birim", "ADET"),
+                    KdvOran = ReadString(el, "kdvOran", "0"),
+                    Barkod = ReadString(el, "barkod"),
+                    Aciklama = ReadString(el, "aciklama"),
+                    Milyem = InferMilyemFromName(ReadString(el, "ad")),
+                    GramAgirlik = 1m,
+                    SyncedToBilsoft = true
+                });
+            }
+
+            return list;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Live Bilsoft V4 /api/Stok/getall failed.");
+            return null;
+        }
+    }
+
+    private async Task<List<BilsoftInvoiceDto>?> FetchLiveInvoicesFromBilsoftAsync(string token, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var client = CreateAuthorizedClient(token);
+            using var content = new StringContent("{}", Encoding.UTF8, "application/json");
+            using var resp = await client.PostAsync($"{_options.BaseUrl}/api/Fatura/GetListAll", content, cancellationToken);
+            if (!resp.IsSuccessStatusCode) return null;
+
+            var body = await resp.Content.ReadAsStringAsync(cancellationToken);
+            using var doc = JsonDocument.Parse(body);
+            if (!TryGetDataArray(doc.RootElement, out var arr)) return null;
+
+            var list = new List<BilsoftInvoiceDto>();
+            foreach (var el in arr.EnumerateArray())
+            {
+                var rawType = ReadString(el, "faturaTuru", "SATIS");
+                var faturaTurId = ReadInt(el, "faturaTurId");
+                var normalizedType = (faturaTurId == 2 ||
+                                      rawType.Contains("ALIŞ", StringComparison.OrdinalIgnoreCase) ||
+                                      rawType.Contains("ALIS", StringComparison.OrdinalIgnoreCase) ||
+                                      rawType.Contains("Alış", StringComparison.OrdinalIgnoreCase))
+                    ? "ALIS"
+                    : "SATIS";
+
+                var gToplam = ReadDecimal(el, "gtoplam");
+                var toplam = ReadDecimal(el, "toplam");
+
+                list.Add(new BilsoftInvoiceDto
+                {
+                    Id = ReadInt(el, "id"),
+                    EvrakNo = ReadString(el, "evrakNo", $"BLS-{ReadInt(el, "id")}"),
+                    FaturaTuru = normalizedType,
+                    Unvan = ReadString(el, "unvan", "Müşteri"),
+                    FatTarih = ParseBilsoftDate(ReadString(el, "fatTarih")),
+                    Toplam = toplam,
+                    Kdv = ReadDecimal(el, "kdv"),
+                    GToplam = gToplam > 0m ? gToplam : toplam,
+                    Maliyet = ReadDecimal(el, "maliyet"),
+                    OdemeSekli = ReadString(el, "odemeSekli", "Nakit"),
+                    ParaBirimi = ReadString(el, "paraBirimi", "TRY"),
+                    Aciklama = ReadString(el, "aciklama"),
+                    SyncedToBilsoft = true
+                });
+            }
+
+            return list;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Live Bilsoft V4 /api/Fatura/GetListAll failed.");
+            return null;
+        }
+    }
+
+    private async Task<int?> PostStockToLiveBilsoftAsync(string token, BilsoftStockRecord stock, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var client = CreateAuthorizedClient(token);
+            var payload = new
+            {
+                kod = stock.Kod,
+                ad = stock.Ad,
+                grup = stock.Grup,
+                aFiyat = stock.AFiyat,
+                sFiyat = stock.SFiyat,
+                kdvOran = stock.KdvOran,
+                kdvDahil = "Kdv Dahil",
+                otvOran = "0",
+                otvDahil = "Ötv Haric",
+                birim = string.IsNullOrWhiteSpace(stock.Birim) ? "Adet" : stock.Birim,
+                barkod = stock.Barkod,
+                marka = "Bilsoft",
+                aciklama = stock.Aciklama,
+                stokGrupId = 1,
+                kdvDahilId = 1,
+                otvDahilId = 4,
+                oivDahilId = 6,
+                birimId = 1,
+                markaId = 1,
+                alisDovizTurId = 2,
+                satisDovizTurId = 2,
+                subeAdi = _options.SubeAd,
+                kullaniciAdi = _options.KullaniciAdi
+            };
+
+            using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+            using var resp = await client.PostAsync($"{_options.BaseUrl}/api/Stok/add", content, cancellationToken);
+            var body = await resp.Content.ReadAsStringAsync(cancellationToken);
+            if (!resp.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("Bilsoft V4 /api/Stok/add HTTP {Code} for {Kod}: {Body}", (int)resp.StatusCode, stock.Kod, body);
+                return null;
+            }
+
+            return TryExtractIdFromResponse(body) ?? 1;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Bilsoft V4 /api/Stok/add failed for {Kod}.", stock.Kod);
+            return null;
+        }
+    }
+
+    private async Task<int?> PostInvoiceToLiveBilsoftAsync(string token, BilsoftInvoiceRecord inv, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var client = CreateAuthorizedClient(token);
+            var isPurchase = inv.FaturaTuru.Equals("ALIS", StringComparison.OrdinalIgnoreCase);
+            var localDt = inv.FatTarih.AddHours(3);
+            var isoDate = localDt.ToString("yyyy-MM-dd'T'00:00:00");
+
+            var payload = new
+            {
+                cariId = 1,
+                cariKod = "1",
+                unvan = inv.Unvan,
+                evrakNo = inv.EvrakNo,
+                fatTarih = isoDate,
+                sevkTarih = isoDate,
+                saat = localDt.ToString("HH:mm"),
+                toplam = inv.Toplam,
+                kdv = inv.Kdv,
+                gtoplam = inv.GToplam,
+                odenen = inv.GToplam,
+                alinan = inv.GToplam,
+                maliyet = inv.Maliyet,
+                odemeSekli = inv.OdemeSekli,
+                odemeSekliId = 2,
+                faturaTuru = isPurchase ? "ALIŞ FATURASI" : "SATIŞ FATURASI",
+                faturaTurId = isPurchase ? 2 : 1,
+                paraBirimi = "TRY",
+                dovizTurId = 2,
+                dovizKur = "1",
+                eFaturaDovizKur = "1",
+                aciklama = inv.Aciklama,
+                subeAdi = _options.SubeAd,
+                kullaniciAdi = _options.KullaniciAdi
+            };
+
+            using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+            using var resp = await client.PostAsync($"{_options.BaseUrl}/api/Fatura/Add", content, cancellationToken);
+            var body = await resp.Content.ReadAsStringAsync(cancellationToken);
+            if (!resp.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("Bilsoft V4 /api/Fatura/Add HTTP {Code} for {EvrakNo}: {Body}", (int)resp.StatusCode, inv.EvrakNo, body);
+                return null;
+            }
+
+            return TryExtractIdFromResponse(body) ?? 1;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Bilsoft V4 /api/Fatura/Add failed for {EvrakNo}.", inv.EvrakNo);
+            return null;
+        }
+    }
+
+    private HttpClient CreateAuthorizedClient(string token)
+    {
+        var client = _httpClientFactory.CreateClient("BilsoftApi");
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return client;
+    }
+
+    // ==================== LOCAL DB & HAS ENRICHMENT HELPERS ====================
+
+    private async Task<List<BilsoftInvoiceDto>> LoadLocalInvoicesAsync(CancellationToken cancellationToken)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var rows = await db.BilsoftInvoices
+            .AsNoTracking()
+            .OrderByDescending(i => i.FatTarih)
+            .ToListAsync(cancellationToken);
+
+        return rows.Select(MapInvoiceDto).ToList();
+    }
+
+    private async Task EnrichInvoicesWithHasRatesAsync(List<BilsoftInvoiceDto> invoices, CancellationToken cancellationToken)
+    {
+        if (invoices.Count == 0) return;
+
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var hasHistory = await GetHasPriceHistoryAsync(db, cancellationToken);
+
+        var liveHas = _rateCacheService.GetRateByCode("HAS");
+        var fallbackHasSell = liveHas?.FinalSell > 0m ? liveHas.FinalSell : 6133.00m;
+
+        foreach (var inv in invoices)
+        {
+            if (inv.HasRateAtDate <= 0m)
+            {
+                if (hasHistory.Count > 0)
+                {
+                    var nearest = hasHistory.MinBy(p => Math.Abs((p.RecordedAt - inv.FatTarih).TotalMinutes));
+                    inv.HasRateAtDate = nearest is not null && nearest.FinalSell > 0m
+                        ? nearest.FinalSell
+                        : fallbackHasSell;
+                }
+                else
+                {
+                    inv.HasRateAtDate = fallbackHasSell;
+                }
+            }
+
+            var hasGrams = inv.HasRateAtDate > 0m
+                ? Math.Round(inv.GToplam / inv.HasRateAtDate, 3)
+                : 0m;
+            var isPurchase = inv.FaturaTuru.Equals("ALIS", StringComparison.OrdinalIgnoreCase);
+
+            inv.HasEquivalentGrams = hasGrams;
+            inv.SignedTl = isPurchase ? -inv.GToplam : inv.GToplam;
+            inv.SignedHasGrams = isPurchase ? -hasGrams : hasGrams;
+        }
+    }
+
+    private static async Task<List<PriceHistory>> GetHasPriceHistoryAsync(AppDbContext db, CancellationToken cancellationToken)
+    {
+        var hasItemId = await db.MarketItems
+            .AsNoTracking()
+            .Where(m => m.Code == "HAS")
+            .Select(m => m.Id)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (hasItemId == 0) return new List<PriceHistory>();
+
+        return await db.PriceHistories
+            .AsNoTracking()
+            .Where(h => h.ItemId == hasItemId)
+            .OrderBy(h => h.RecordedAt)
+            .ToListAsync(cancellationToken);
+    }
+
+    private static BilsoftInvoiceRecord BuildSeedInvoice(
+        string evrakNo,
+        string tur,
+        string unvan,
+        DateTime dateUtc,
+        decimal gToplam,
+        decimal hasRateAtDate,
+        string odemeSekli,
+        string aciklama) => new()
+    {
+        EvrakNo = evrakNo,
+        FaturaTuru = tur,
+        Unvan = unvan,
+        FatTarih = dateUtc,
+        Toplam = gToplam,
+        Kdv = 0m,
+        GToplam = gToplam,
+        Maliyet = Math.Round(gToplam * 0.96m, 2),
+        OdemeSekli = odemeSekli,
+        ParaBirimi = "TL",
+        Aciklama = aciklama,
+        HasRateAtDate = hasRateAtDate
+    };
+
+    private static BilsoftStockDto MapStockDto(BilsoftStockRecord r) => new()
+    {
+        Id = r.Id,
+        Kod = r.Kod,
+        Ad = r.Ad,
+        Grup = r.Grup,
+        AFiyat = r.AFiyat,
+        SFiyat = r.SFiyat,
+        Birim = r.Birim,
+        KdvOran = r.KdvOran,
+        Barkod = r.Barkod,
+        Milyem = r.Milyem,
+        GramAgirlik = r.GramAgirlik,
+        Aciklama = r.Aciklama,
+        SyncedToBilsoft = r.SyncedToBilsoft
+    };
+
+    private static BilsoftInvoiceDto MapInvoiceDto(BilsoftInvoiceRecord r) => new()
+    {
+        Id = r.Id,
+        EvrakNo = r.EvrakNo,
+        FaturaTuru = r.FaturaTuru,
+        Unvan = r.Unvan,
+        FatTarih = r.FatTarih,
+        Toplam = r.Toplam,
+        Kdv = r.Kdv,
+        GToplam = r.GToplam,
+        Maliyet = r.Maliyet,
+        OdemeSekli = r.OdemeSekli,
+        ParaBirimi = r.ParaBirimi,
+        Aciklama = r.Aciklama,
+        SyncedToBilsoft = r.SyncedToBilsoft,
+        HasRateAtDate = r.HasRateAtDate ?? 0m
+    };
+
+    private void TryExtractDonemInfo(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("data", out var dataEl)) return;
+
+            // Bilsoft V4 format: data.firmaVeritabaniDTO[0].veritabaniAd & firmaVeritabaniDonemDTO[0].donemYil
+            if (dataEl.ValueKind == JsonValueKind.Object &&
+                dataEl.TryGetProperty("firmaVeritabaniDTO", out var vtArr) &&
+                vtArr.ValueKind == JsonValueKind.Array &&
+                vtArr.GetArrayLength() > 0)
+            {
+                var vt = vtArr[0];
+                var dbAd = ReadString(vt, "veritabaniAd");
+                if (!string.IsNullOrWhiteSpace(dbAd)) _options.VeritabaniAd = dbAd;
+
+                if (vt.TryGetProperty("firmaVeritabaniDonemDTO", out var dArr) &&
+                    dArr.ValueKind == JsonValueKind.Array &&
+                    dArr.GetArrayLength() > 0)
+                {
+                    var donem = ReadString(dArr[0], "donemYil");
+                    if (!string.IsNullOrWhiteSpace(donem)) _options.DonemYil = donem;
+                }
+                return;
+            }
+
+            JsonElement first = dataEl.ValueKind == JsonValueKind.Array && dataEl.GetArrayLength() > 0
+                ? dataEl[0]
+                : dataEl;
+
+            if (first.ValueKind != JsonValueKind.Object) return;
+
+            var fallbackDb = ReadString(first, "veritabaniAd");
+            var fallbackDonem = ReadString(first, "donemYil");
+            var sube = ReadString(first, "subeAd");
+
+            if (!string.IsNullOrWhiteSpace(fallbackDb)) _options.VeritabaniAd = fallbackDb;
+            if (!string.IsNullOrWhiteSpace(fallbackDonem)) _options.DonemYil = fallbackDonem;
+            if (!string.IsNullOrWhiteSpace(sube)) _options.SubeAd = sube;
+        }
+        catch
+        {
+            // ignore
+        }
+    }
+
+    private static string? ExtractTokenFromLoginResponse(string json, out DateTime? expiresAtUtc)
+    {
+        expiresAtUtc = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.TryGetProperty("data", out var dataEl))
+            {
+                if (dataEl.ValueKind == JsonValueKind.String)
+                    return dataEl.GetString();
+
+                if (dataEl.ValueKind == JsonValueKind.Object)
+                {
+                    if (dataEl.TryGetProperty("expiration", out var expEl) && DateTime.TryParse(expEl.GetString(), out var dt))
+                        expiresAtUtc = dt.ToUniversalTime();
+
+                    foreach (var key in new[] { "token", "accessToken", "jwtToken" })
+                    {
+                        if (dataEl.TryGetProperty(key, out var tokEl) && tokEl.ValueKind == JsonValueKind.String)
+                            return tokEl.GetString();
+                    }
+                }
+            }
+
+            if (root.TryGetProperty("token", out var rootTok) && rootTok.ValueKind == JsonValueKind.String)
+                return rootTok.GetString();
+        }
+        catch
+        {
+            // ignore
+        }
+
+        return null;
+    }
+
+    private static string? ExtractBilsoftMessage(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("message", out var msg))
+                return msg.GetString();
+        }
+        catch
+        {
+            // ignore
+        }
+
+        return null;
+    }
+
+    private static bool TryGetDataArray(JsonElement root, out JsonElement arrayEl)
+    {
+        if (root.ValueKind == JsonValueKind.Array)
+        {
+            arrayEl = root;
+            return true;
+        }
+
+        if (root.ValueKind == JsonValueKind.Object &&
+            root.TryGetProperty("data", out var dataEl) &&
+            dataEl.ValueKind == JsonValueKind.Array)
+        {
+            arrayEl = dataEl;
+            return true;
+        }
+
+        arrayEl = default;
+        return false;
+    }
+
+    private static int? TryExtractIdFromResponse(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("data", out var dataEl))
+            {
+                if (dataEl.ValueKind == JsonValueKind.Number && dataEl.TryGetInt32(out var id)) return id;
+                if (dataEl.ValueKind == JsonValueKind.Object && dataEl.TryGetProperty("id", out var idEl) && idEl.TryGetInt32(out var objId)) return objId;
+            }
+        }
+        catch
+        {
+            // ignore
+        }
+        return null;
+    }
+
+    private static string ReadString(JsonElement el, string prop, string fallback = "")
+    {
+        if (el.TryGetProperty(prop, out var p) && p.ValueKind == JsonValueKind.String)
+            return p.GetString() ?? fallback;
+        return fallback;
+    }
+
+    private static int ReadInt(JsonElement el, string prop)
+    {
+        if (el.TryGetProperty(prop, out var p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out var v))
+            return v;
+        return 0;
+    }
+
+    private static decimal ReadDecimal(JsonElement el, string prop)
+    {
+        if (!el.TryGetProperty(prop, out var p)) return 0m;
+        if (p.ValueKind == JsonValueKind.Number && p.TryGetDecimal(out var d)) return d;
+        if (p.ValueKind == JsonValueKind.String &&
+            decimal.TryParse(p.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out var parsed))
+            return parsed;
+        return 0m;
+    }
+
+    private static DateTime ParseBilsoftDate(string raw)
+    {
+        if (DateTime.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var dt))
+            return dt.ToUniversalTime();
+        if (DateTime.TryParse(raw, CultureInfo.GetCultureInfo("tr-TR"), DateTimeStyles.AssumeLocal, out var trDt))
+            return trDt.ToUniversalTime();
+        return DateTime.UtcNow;
+    }
+
+    private static decimal InferMilyemFromName(string name)
+    {
+        if (name.Contains("24", StringComparison.OrdinalIgnoreCase) || name.Contains("Has", StringComparison.OrdinalIgnoreCase)) return 0.995m;
+        if (name.Contains("22", StringComparison.OrdinalIgnoreCase) || name.Contains("Çeyrek", StringComparison.OrdinalIgnoreCase) || name.Contains("Ata", StringComparison.OrdinalIgnoreCase)) return 0.916m;
+        if (name.Contains("18", StringComparison.OrdinalIgnoreCase)) return 0.750m;
+        if (name.Contains("14", StringComparison.OrdinalIgnoreCase)) return 0.585m;
+        if (name.Contains("8 Ayar", StringComparison.OrdinalIgnoreCase)) return 0.333m;
+        return 0.916m;
+    }
+}

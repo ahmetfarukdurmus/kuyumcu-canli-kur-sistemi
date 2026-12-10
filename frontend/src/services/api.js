@@ -57,4 +57,35 @@ export const api = {
     request(`/api/admin/sources/${sourceId}/toggle`, {
       method: 'PATCH',
     }),
+
+  // Bilsoft Ön Muhasebe + Has Analiz + Tezgah POS
+  getBilsoftStatus: () => request('/api/bilsoft/status'),
+  configureBilsoft: (payload) =>
+    request('/api/bilsoft/configure', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getBilsoftStocks: () => request('/api/bilsoft/stocks'),
+  getBilsoftInvoices: () => request('/api/bilsoft/invoices'),
+  seedBilsoftDemo: () =>
+    request('/api/bilsoft/seed-demo', {
+      method: 'POST',
+    }),
+  getHasAnalysis: () => request('/api/bilsoft/has-analysis'),
+  lockPosRate: () =>
+    request('/api/bilsoft/pos/lock-rate', {
+      method: 'POST',
+    }),
+  checkoutPos: async (payload) => {
+    const response = await fetch(`${API_BASE}/api/bilsoft/pos/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json();
+    if (!response.ok && !data?.blockedByLossGuard) {
+      throw new Error(data?.message || `İşlem başarısız (HTTP ${response.status})`);
+    }
+    return data;
+  },
 };

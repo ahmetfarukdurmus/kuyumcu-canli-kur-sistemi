@@ -8,6 +8,8 @@ var builder = WebApplication.CreateBuilder(args);
 // 1. Options
 builder.Services.Configure<RateEngineOptions>(
     builder.Configuration.GetSection(RateEngineOptions.SectionName));
+builder.Services.Configure<BilsoftOptions>(
+    builder.Configuration.GetSection(BilsoftOptions.SectionName));
 
 // 2. PostgreSQL + EF Core
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection")
@@ -33,10 +35,17 @@ builder.Services.AddHttpClient("ExternalRateProviders", client =>
     client.Timeout = TimeSpan.FromSeconds(5);
 });
 
+builder.Services.AddHttpClient("BilsoftApi", client =>
+{
+    client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json");
+    client.Timeout = TimeSpan.FromSeconds(15);
+});
+
 // 5. Domain Services & Background 3-Second Engine
 builder.Services.AddSingleton<RateEngineState>();
 builder.Services.AddSingleton<RateCalculationService>();
 builder.Services.AddSingleton<RateCacheService>();
+builder.Services.AddSingleton<BilsoftApiService>();
 
 builder.Services.AddSingleton<LiveSimulationProvider>();
 builder.Services.AddSingleton<IRateProvider, HaremAltinProvider>();
