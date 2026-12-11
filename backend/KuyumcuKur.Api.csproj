@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk.Web">
+﻿<Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
@@ -6,6 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>KuyumcuKur.Api</RootNamespace>
     <UseAppHost>false</UseAppHost>
+    <UserSecretsId>e4bf2791-dd40-4901-b8ee-41b4e205307d</UserSecretsId>
   </PropertyGroup>
 
   <ItemGroup>

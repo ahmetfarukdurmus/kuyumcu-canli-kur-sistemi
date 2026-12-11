@@ -5,6 +5,12 @@ using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Yerel gizli yapılandırma (appsettings.Local.json) + dotnet user-secrets + ortam değişkenleri
+builder.Configuration
+    .AddJsonFile("appsettings.Local.json", optional: true, reloadOnChange: true)
+    .AddUserSecrets<Program>(optional: true)
+    .AddEnvironmentVariables();
+
 // 1. Options
 builder.Services.Configure<RateEngineOptions>(
     builder.Configuration.GetSection(RateEngineOptions.SectionName));
@@ -12,8 +18,12 @@ builder.Services.Configure<BilsoftOptions>(
     builder.Configuration.GetSection(BilsoftOptions.SectionName));
 
 // 2. PostgreSQL + EF Core
-var connectionString = builder.Configuration.GetConnectionString("DefaultConnection")
-    ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection is not configured.");
+var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
+if (string.IsNullOrWhiteSpace(connectionString))
+{
+    throw new InvalidOperationException(
+        "ConnectionStrings:DefaultConnection yapılandırılmamış. Lütfen 'dotnet user-secrets set' veya 'appsettings.Local.json' üzerinden tanımlayın.");
+}
 
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseNpgsql(connectionString));
