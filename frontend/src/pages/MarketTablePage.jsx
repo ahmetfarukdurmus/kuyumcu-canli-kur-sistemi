@@ -49,29 +49,29 @@ export default function MarketTablePage({ rates, flashMap, onSelectForHistory })
       {/* Başlık ve Arama */}
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-extrabold tracking-tight text-[#0F172A]">
+          <h1 className="text-2xl font-extrabold tracking-tight text-[#010109]">
             Detaylı Piyasa ve Tüm Kurlar
           </h1>
-          <p className="text-sm text-[#475569] mt-0.5">
+          <p className="text-sm text-[#616371] mt-0.5">
             Tüm altın, sarrafiye, bilezik/ayar ve döviz kurlarının alış, satış, makas ve gün içi istatistikleri.
           </p>
         </div>
 
         {/* Anlık Arama Kutusu */}
         <div className="relative w-full sm:w-80">
-          <Search className="w-4 h-4 text-[#475569] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <Search className="w-4 h-4 text-[#616371] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Kalem adı veya kodu ara (örn: Çeyrek, USD)..."
-            className="w-full pl-10 pr-9 py-2.5 bg-white border border-[#E2E8F0] rounded-xl text-sm text-[#0F172A] placeholder-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-amber-500/30 focus:border-amber-500 shadow-sm transition"
+            className="w-full pl-10 pr-9 py-2.5 bg-white border border-[#E4E4E7] rounded-xl text-sm text-[#010109] placeholder-[#808392] focus:outline-none focus:ring-2 focus:ring-[#023E8A]/20 focus:border-[#023E8A] shadow-sm transition"
           />
           {searchQuery && (
             <button
               type="button"
               onClick={() => setSearchQuery('')}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-[#475569] hover:text-[#0F172A]"
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-[#616371] hover:text-[#010109]"
               aria-label="Aramayı temizle"
             >
               <X className="w-4 h-4" />
@@ -91,16 +91,16 @@ export default function MarketTablePage({ rates, flashMap, onSelectForHistory })
               onClick={() => setSelectedCategory(cat.key)}
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold whitespace-nowrap border transition ${
                 isActive
-                  ? 'bg-[#0F172A] text-white border-[#0F172A] shadow-sm'
-                  : 'bg-white text-[#475569] border-[#E2E8F0] hover:text-[#0F172A] hover:border-slate-300'
+                  ? 'bg-[#023E8A] text-white border-[#023E8A] shadow-sm'
+                  : 'bg-white text-[#494D5F] border-[#E4E4E7] hover:text-[#023E8A] hover:border-[#7CB4FD] hover:bg-[#E5F0FF]/40'
               }`}
             >
               <span>{cat.label}</span>
               <span
                 className={`text-xs px-1.5 py-0.5 rounded-md tabular-nums ${
                   isActive
-                    ? 'bg-white/15 text-white'
-                    : 'bg-[#F8FAFC] text-[#475569] border border-[#E2E8F0]'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-[#F3F3F4] text-[#616371] border border-[#E4E4E7]'
                 }`}
               >
                 {categoryCounts[cat.key] || 0}
@@ -111,11 +111,11 @@ export default function MarketTablePage({ rates, flashMap, onSelectForHistory })
       </div>
 
       {/* Kapsamlı Tablo */}
-      <div className="bg-white rounded-2xl border border-[#E2E8F0] shadow-sm overflow-hidden">
+      <div className="bs-card overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] font-bold uppercase tracking-wider text-[#475569]">
+              <tr className="bg-[#E5F0FF]/45 border-b border-[#E4E4E7] text-[11px] font-bold uppercase tracking-wider text-[#023E8A]">
                 <th className="py-3.5 px-4">Kalem Kodu</th>
                 <th className="py-3.5 px-4">Kalem Adı</th>
                 <th className="py-3.5 px-4 text-right">Alış Fiyatı</th>
@@ -127,10 +127,10 @@ export default function MarketTablePage({ rates, flashMap, onSelectForHistory })
                 <th className="py-3.5 px-4 text-right">Güncelleme</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#E2E8F0] text-sm">
+            <tbody className="divide-y divide-[#E4E4E7] text-sm">
               {filteredRates.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-12 text-center text-[#475569]">
+                  <td colSpan={9} className="py-12 text-center text-[#616371]">
                     Arama kriterinize uygun kur kalemi bulunamadı.
                   </td>
                 </tr>
@@ -152,10 +152,10 @@ export default function MarketTablePage({ rates, flashMap, onSelectForHistory })
                   return (
                     <tr
                       key={rate.code}
-                      className={`hover:bg-[#F8FAFC] transition-colors ${rowFlashClass}`}
+                      className={`even:bg-[#F3F3F4]/35 hover:bg-[#E5F0FF]/30 transition-colors ${rowFlashClass}`}
                     >
                       <td className="py-3.5 px-4">
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#F8FAFC] border border-[#E2E8F0] font-mono text-xs font-semibold text-[#475569]">
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#F3F3F4] border border-[#E4E4E7] font-mono text-xs font-semibold text-[#494D5F]">
                           {rate.code}
                         </span>
                       </td>
@@ -166,16 +166,16 @@ export default function MarketTablePage({ rates, flashMap, onSelectForHistory })
                             <button
                               type="button"
                               onClick={() => onSelectForHistory?.(rate.code)}
-                              className="font-bold text-[#0F172A] hover:text-amber-700 transition text-left flex items-center gap-1.5 group"
+                              className="font-bold text-[#010109] hover:text-[#023E8A] transition text-left flex items-center gap-1.5 group"
                               title="Grafik analizini aç"
                             >
                               <span>{rate.name}</span>
-                              <LineChart className="w-3.5 h-3.5 text-[#94A3B8] opacity-0 group-hover:opacity-100 transition" />
+                              <LineChart className="w-3.5 h-3.5 text-[#023E8A] opacity-0 group-hover:opacity-100 transition" />
                             </button>
-                            <div className="text-[11px] text-[#475569]">
+                            <div className="text-[11px] text-[#616371]">
                               {CATEGORY_META[rate.category]?.label || rate.category}
                               {rate.isVitrin && (
-                                <span className="ml-1.5 text-amber-700 font-semibold">
+                                <span className="ml-1.5 text-[#E16F0B] font-bold">
                                   • Vitrin
                                 </span>
                               )}
@@ -187,39 +187,39 @@ export default function MarketTablePage({ rates, flashMap, onSelectForHistory })
                       <td
                         className={`py-3.5 px-4 text-right font-bold tabular-nums ${
                           flash?.dir === 'ARTIS'
-                            ? 'text-[#16A34A]'
+                            ? 'text-[#178541]'
                             : flash?.dir === 'DUSUS'
-                            ? 'text-[#DC2626]'
-                            : 'text-[#0F172A]'
+                            ? 'text-[#B91228]'
+                            : 'text-[#010109]'
                         }`}
                       >
                         {formatPrice(rate.finalBuy, rate.decimalPlaces)}
-                        {unit && <span className="text-xs text-[#475569] ml-0.5">{unit}</span>}
+                        {unit && <span className="text-xs text-[#616371] ml-0.5">{unit}</span>}
                       </td>
 
                       <td
                         className={`py-3.5 px-4 text-right font-bold tabular-nums ${
                           flash?.dir === 'ARTIS'
-                            ? 'text-[#16A34A]'
+                            ? 'text-[#178541]'
                             : flash?.dir === 'DUSUS'
-                            ? 'text-[#DC2626]'
-                            : 'text-[#0F172A]'
+                            ? 'text-[#B91228]'
+                            : 'text-[#023E8A]'
                         }`}
                       >
                         {formatPrice(rate.finalSell, rate.decimalPlaces)}
-                        {unit && <span className="text-xs text-[#475569] ml-0.5">{unit}</span>}
+                        {unit && <span className="text-xs text-[#616371] ml-0.5">{unit}</span>}
                       </td>
 
-                      <td className="py-3.5 px-4 text-right font-medium text-[#475569] tabular-nums">
+                      <td className="py-3.5 px-4 text-right font-medium text-[#616371] tabular-nums">
                         {formatPrice(spread, rate.decimalPlaces)}
                         {unit && <span className="text-xs ml-0.5">{unit}</span>}
                       </td>
 
-                      <td className="py-3.5 px-4 text-right text-[#475569] tabular-nums">
+                      <td className="py-3.5 px-4 text-right text-[#616371] tabular-nums">
                         {formatPrice(rate.dailyLow, rate.decimalPlaces)}
                       </td>
 
-                      <td className="py-3.5 px-4 text-right text-[#475569] tabular-nums">
+                      <td className="py-3.5 px-4 text-right text-[#616371] tabular-nums">
                         {formatPrice(rate.dailyHigh, rate.decimalPlaces)}
                       </td>
 
@@ -227,10 +227,10 @@ export default function MarketTablePage({ rates, flashMap, onSelectForHistory })
                         <span
                           className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold tabular-nums border ${
                             isUp
-                              ? 'bg-green-50 text-[#16A34A] border-green-200'
+                              ? 'bg-[#ECFCF2] text-[#178541] border-[#1EA853]/30'
                               : isDown
-                              ? 'bg-red-50 text-[#DC2626] border-red-200'
-                              : 'bg-slate-50 text-[#475569] border-[#E2E8F0]'
+                              ? 'bg-[#F8D9DF] text-[#B91228] border-[#E73A41]/30'
+                              : 'bg-[#F3F3F4] text-[#616371] border-[#E4E4E7]'
                           }`}
                         >
                           {isUp ? (
@@ -244,7 +244,7 @@ export default function MarketTablePage({ rates, flashMap, onSelectForHistory })
                         </span>
                       </td>
 
-                      <td className="py-3.5 px-4 text-right text-xs font-medium text-[#475569] tabular-nums">
+                      <td className="py-3.5 px-4 text-right text-xs font-medium text-[#616371] tabular-nums">
                         {formatClock(rate.updatedAt)}
                       </td>
                     </tr>

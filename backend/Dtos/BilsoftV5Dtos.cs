@@ -32,16 +32,38 @@ public sealed class BilsoftV5BranchDto
 public sealed class BilsoftV5AuthStateDto
 {
     public string BaseUrl { get; set; } = string.Empty;
+    public bool RequireRuntimeLogin { get; set; } = true;
     public bool IsConfigured { get; set; }
+    public bool Connected { get; set; }
     public bool IsAuthenticated { get; set; }
     public bool HasAccessToken { get; set; }
     public bool HasRefreshToken { get; set; }
     public string TokenMasked { get; set; } = string.Empty;
     public string? SelectedBranchId { get; set; }
     public string? SelectedBranchName { get; set; }
+    public DateTime? ExpiresAt { get; set; }
     public DateTime? TokenExpiresAtUtc { get; set; }
     public DateTime? RefreshTokenExpiresAtUtc { get; set; }
     public string StatusMessage { get; set; } = string.Empty;
+    public List<BilsoftV5BranchDto> AvailableBranches { get; set; } = new();
+}
+
+public sealed class BilsoftV5LoginRequest
+{
+    public string? TaxNo { get; set; }
+    public string? Username { get; set; }
+    public string? Password { get; set; }
+    public string? BranchId { get; set; }
+}
+
+public sealed class BilsoftV5AuthActionResponseDto
+{
+    public bool Success { get; set; }
+    public bool Connected { get; set; }
+    public DateTime? ExpiresAt { get; set; }
+    public string? SelectedBranchId { get; set; }
+    public string? SelectedBranchName { get; set; }
+    public string Message { get; set; } = string.Empty;
     public List<BilsoftV5BranchDto> AvailableBranches { get; set; } = new();
 }
 
@@ -968,5 +990,99 @@ public sealed class BilsoftV5CreateInvoiceResultDto
     public string? Message { get; set; }
     public BilsoftV5CreatedInvoiceDataDto? Data { get; set; }
     public BilsoftV5ErrorInfo? Error { get; set; }
+}
+
+// ==================== V5 POS & HAS ANALIZ DTOs ====================
+
+public sealed class BilsoftV5PosStockDto
+{
+    public int Id { get; set; }
+    public int StockId { get; set; }
+    public int StockVariantId { get; set; }
+    public int StockSubUnitId { get; set; }
+    public string Kod { get; set; } = string.Empty;
+    public string Ad { get; set; } = string.Empty;
+    public string Grup { get; set; } = string.Empty;
+    public decimal AFiyat { get; set; }
+    public decimal SFiyat { get; set; }
+    public string Birim { get; set; } = "ADET";
+    public string KdvOran { get; set; } = "0";
+    public string Barkod { get; set; } = string.Empty;
+    public decimal Milyem { get; set; } = 0.916m;
+    public decimal GramAgirlik { get; set; } = 1m;
+    public decimal Bakiye { get; set; }
+    public string Aciklama { get; set; } = string.Empty;
+    public bool SyncedToBilsoft { get; set; } = true;
+}
+
+public sealed class BilsoftV5PosCheckoutRequest
+{
+    public string? LockId { get; set; }
+
+    /// <summary>
+    /// Satis | SadeceBozum | Takas
+    /// </summary>
+    public string TransactionType { get; set; } = "Satis";
+
+    /// <summary>
+    /// SARRAFIYE (Mod A) | GRAM (Mod B)
+    /// </summary>
+    public string SaleMode { get; set; } = "GRAM";
+
+    public string? RateCode { get; set; }
+
+    [Range(0, 100000)]
+    public decimal Quantity { get; set; } = 1m;
+
+    [Required]
+    [MaxLength(160)]
+    public string CustomerName { get; set; } = "Perakende Müşteri";
+
+    [MaxLength(160)]
+    public string ProductName { get; set; } = string.Empty;
+
+    public string? ProductCode { get; set; }
+
+    // Opsiyonel V5 ilişkisel ID'ler (boş bırakılırsa aktif V5 listelerinden dinamik çözülür)
+    public int? CurrentId { get; set; }
+    public int? SafeId { get; set; }
+    public int? StockId { get; set; }
+    public int? StockVariantId { get; set; }
+    public int? StockSubUnitId { get; set; }
+    public int? CurrencyId { get; set; }
+    public int? TaxId { get; set; }
+    public int? TaxTypeId { get; set; }
+    public decimal? TaxPercent { get; set; }
+    public string? InvoicePrefix { get; set; }
+
+    [Range(0, 100000)]
+    public decimal Grams { get; set; }
+
+    [Range(0, 1.0)]
+    public decimal PurityMilyem { get; set; } = 0.916m;
+
+    [Range(0, 10000000)]
+    public decimal LaborFeeTl { get; set; }
+
+    [Range(0, 10000000)]
+    public decimal DiscountTl { get; set; }
+
+    public decimal? OverrideSalePriceTl { get; set; }
+
+    [Range(0, 50)]
+    public decimal MinMarginPercent { get; set; } = 2.0m;
+
+    /// <summary>
+    /// Kullanıcı arayüzden "Eşik altı / zararına satışı yine de onayla" seçeneğini işaretlediğinde true gelir.
+    /// </summary>
+    public bool AllowBelowMargin { get; set; } = false;
+
+    [Required]
+    public string PaymentMethod { get; set; } = "NAKIT";
+
+    [Range(0, 25)]
+    public decimal PosCommissionPercent { get; set; }
+
+    public List<PosScrapGoldLineDto> ScrapLines { get; set; } = new();
 }
 

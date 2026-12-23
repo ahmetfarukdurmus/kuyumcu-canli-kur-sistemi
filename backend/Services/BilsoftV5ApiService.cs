@@ -36,6 +36,13 @@ public sealed class BilsoftV5ApiService
     private List<BilsoftV5BranchDto> _availableBranches = new();
     private string _lastStatusMessage = "Bilsoft V5 oturumu henüz başlatılmadı.";
 
+    // Yalnızca bellek içi (diske yazılmaz) runtime giriş bilgileri
+    private bool _hasRuntimeLogin;
+    private string? _runtimeTaxNo;
+    private string? _runtimeUsername;
+    private string? _runtimePassword;
+    private string? _runtimeBranchId;
+
     public BilsoftV5ApiService(
         IHttpClientFactory httpClientFactory,
         IOptions<BilsoftV5Options> options,
@@ -53,30 +60,53 @@ public sealed class BilsoftV5ApiService
             TaxNo = opt.TaxNo?.Trim() ?? string.Empty,
             Username = opt.Username?.Trim() ?? string.Empty,
             Password = opt.Password?.Trim() ?? string.Empty,
-            BranchId = opt.BranchId?.Trim() ?? string.Empty
+            BranchId = opt.BranchId?.Trim() ?? string.Empty,
+            RequireRuntimeLogin = opt.RequireRuntimeLogin
         };
     }
 
+    private string EffectiveUsername => _options.RequireRuntimeLogin
+        ? (_runtimeUsername ?? string.Empty)
+        : (!string.IsNullOrWhiteSpace(_runtimeUsername) ? _runtimeUsername : _options.Username);
+
+    private string EffectivePassword => _options.RequireRuntimeLogin
+        ? (_runtimePassword ?? string.Empty)
+        : (!string.IsNullOrWhiteSpace(_runtimePassword) ? _runtimePassword : _options.Password);
+
+    private string EffectiveTaxNo => _options.RequireRuntimeLogin
+        ? (_runtimeTaxNo ?? string.Empty)
+        : (!string.IsNullOrWhiteSpace(_runtimeTaxNo) ? _runtimeTaxNo : _options.TaxNo);
+
+    private string EffectiveBranchId => !string.IsNullOrWhiteSpace(_runtimeBranchId) ? _runtimeBranchId : _options.BranchId;
+
     public bool IsConfigured =>
-        !string.IsNullOrWhiteSpace(_options.Username) &&
-        !string.IsNullOrWhiteSpace(_options.Password);
+        !string.IsNullOrWhiteSpace(EffectiveUsername) &&
+        !string.IsNullOrWhiteSpace(EffectivePassword);
 
     public BilsoftV5AuthStateDto GetAuthState()
     {
         var hasToken = !string.IsNullOrWhiteSpace(_accessToken);
-        var isAuthenticated = hasToken && DateTime.UtcNow < _accessTokenExpiresAtUtc;
+        var isAuthenticated = hasToken &&
+                              DateTime.UtcNow < _accessTokenExpiresAtUtc &&
+                              (!_options.RequireRuntimeLogin || _hasRuntimeLogin);
+        DateTime? expiresAt = hasToken && _accessTokenExpiresAtUtc != DateTime.MinValue
+            ? _accessTokenExpiresAtUtc
+            : null;
 
         return new BilsoftV5AuthStateDto
         {
             BaseUrl = _options.BaseUrl,
+            RequireRuntimeLogin = _options.RequireRuntimeLogin,
             IsConfigured = IsConfigured,
+            Connected = isAuthenticated,
             IsAuthenticated = isAuthenticated,
             HasAccessToken = hasToken,
             HasRefreshToken = !string.IsNullOrWhiteSpace(_refreshToken),
             TokenMasked = hasToken ? "***HIDDEN***" : string.Empty,
-            SelectedBranchId = _selectedBranchId ?? (string.IsNullOrWhiteSpace(_options.BranchId) ? null : _options.BranchId),
+            SelectedBranchId = _selectedBranchId ?? (string.IsNullOrWhiteSpace(EffectiveBranchId) ? null : EffectiveBranchId),
             SelectedBranchName = _selectedBranchName,
-            TokenExpiresAtUtc = hasToken && _accessTokenExpiresAtUtc != DateTime.MinValue ? _accessTokenExpiresAtUtc : null,
+            ExpiresAt = expiresAt,
+            TokenExpiresAtUtc = expiresAt,
             RefreshTokenExpiresAtUtc = !string.IsNullOrWhiteSpace(_refreshToken) && _refreshTokenExpiresAtUtc != DateTime.MinValue
                 ? _refreshTokenExpiresAtUtc
                 : null,
@@ -85,14 +115,141 @@ public sealed class BilsoftV5ApiService
         };
     }
 
-    // ==================== 1. AUTH (2-STEP LOGIN + REFRESH) ====================
+    // ==================== 1. AUTH (2-STEP LOGIN + REFRESH + RUNTIME LOGIN/LOGOUT) ====================
+
+    /// <summary>
+    /// Diske hiçbir kimlik bilgisi yazmadan yalnızca bellek içi oturumda doğrulayıp token yeniler.
+    /// RequireRuntimeLogin=true iken kullanıcı adı ve şifre bu istekten gelmelidir (user-secrets otomatik kullanılmaz).
+    /// </summary>
+    public async Task<BilsoftV5AuthActionResponseDto> LoginRuntimeAsync(
+        BilsoftV5LoginRequest? request,
+        CancellationToken cancellationToken = default)
+    {
+        await _authLock.WaitAsync(cancellationToken);
+        try
+        {
+            var prevTaxNo = _runtimeTaxNo;
+            var prevUsername = _runtimeUsername;
+            var prevPassword = _runtimePassword;
+            var prevBranchId = _runtimeBranchId;
+            var prevHasRuntimeLogin = _hasRuntimeLogin;
+
+            if (_options.RequireRuntimeLogin)
+            {
+                _runtimeTaxNo = request?.TaxNo?.Trim();
+                _runtimeUsername = request?.Username?.Trim();
+                _runtimePassword = request?.Password?.Trim();
+                _runtimeBranchId = request?.BranchId?.Trim();
+            }
+            else if (request is not null)
+            {
+                if (!string.IsNullOrWhiteSpace(request.TaxNo)) _runtimeTaxNo = request.TaxNo.Trim();
+                if (!string.IsNullOrWhiteSpace(request.Username)) _runtimeUsername = request.Username.Trim();
+                if (!string.IsNullOrWhiteSpace(request.Password)) _runtimePassword = request.Password.Trim();
+                if (!string.IsNullOrWhiteSpace(request.BranchId)) _runtimeBranchId = request.BranchId.Trim();
+            }
+
+            if (!IsConfigured)
+            {
+                _runtimeTaxNo = prevTaxNo;
+                _runtimeUsername = prevUsername;
+                _runtimePassword = prevPassword;
+                _runtimeBranchId = prevBranchId;
+                _hasRuntimeLogin = prevHasRuntimeLogin;
+                _lastStatusMessage = _options.RequireRuntimeLogin
+                    ? "Bilsoft V5 girişi için kullanıcı adı ve parola zorunludur."
+                    : "Giriş için kullanıcı adı ve şifre girin veya user-secrets üzerinden tanımlayın.";
+
+                return new BilsoftV5AuthActionResponseDto
+                {
+                    Success = false,
+                    Connected = false,
+                    ExpiresAt = null,
+                    Message = _lastStatusMessage
+                };
+            }
+
+            ClearTokensInternal();
+            var ok = await LoginInternalAsync(cancellationToken);
+
+            if (ok)
+            {
+                _hasRuntimeLogin = true;
+            }
+            else
+            {
+                _hasRuntimeLogin = false;
+                _runtimeTaxNo = null;
+                _runtimeUsername = null;
+                _runtimePassword = null;
+                _runtimeBranchId = null;
+            }
+
+            var connected = ok && !string.IsNullOrWhiteSpace(_accessToken) && DateTime.UtcNow < _accessTokenExpiresAtUtc;
+            return new BilsoftV5AuthActionResponseDto
+            {
+                Success = ok,
+                Connected = connected,
+                ExpiresAt = connected && _accessTokenExpiresAtUtc != DateTime.MinValue ? _accessTokenExpiresAtUtc : null,
+                SelectedBranchId = connected ? _selectedBranchId : null,
+                SelectedBranchName = connected ? _selectedBranchName : null,
+                Message = _lastStatusMessage,
+                AvailableBranches = connected ? _availableBranches.ToList() : new List<BilsoftV5BranchDto>()
+            };
+        }
+        finally
+        {
+            _authLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Bellek içi Bilsoft V5 oturum tokenlarını ve runtime kimlik bilgilerini tamamen temizler.
+    /// </summary>
+    public async Task<BilsoftV5AuthActionResponseDto> LogoutAsync(CancellationToken cancellationToken = default)
+    {
+        await _authLock.WaitAsync(cancellationToken);
+        try
+        {
+            ClearTokensInternal();
+            _hasRuntimeLogin = false;
+            _runtimeTaxNo = null;
+            _runtimeUsername = null;
+            _runtimePassword = null;
+            _runtimeBranchId = null;
+            _selectedBranchId = null;
+            _selectedBranchName = null;
+            _availableBranches = new List<BilsoftV5BranchDto>();
+            _lastStatusMessage = "Bilsoft V5 oturumu kapatıldı.";
+
+            _logger.LogInformation("Bilsoft V5 in-memory session logged out.");
+
+            return new BilsoftV5AuthActionResponseDto
+            {
+                Success = true,
+                Connected = false,
+                ExpiresAt = null,
+                Message = _lastStatusMessage
+            };
+        }
+        finally
+        {
+            _authLock.Release();
+        }
+    }
 
     public async Task<string?> EnsureAccessTokenAsync(bool forceRefresh = false, CancellationToken cancellationToken = default)
     {
+        if (_options.RequireRuntimeLogin && !_hasRuntimeLogin)
+        {
+            _lastStatusMessage = "Bilsoft V5 erişimi için önce oturum açmalısınız.";
+            return null;
+        }
+
         if (!IsConfigured)
         {
-            _lastStatusMessage = "BilsoftV5 kimlik bilgileri (Username/Password) user-secrets içinde tanımlı değil.";
-            _logger.LogWarning("Bilsoft V5 auth skipped because BilsoftV5:Username or BilsoftV5:Password is missing.");
+            _lastStatusMessage = "BilsoftV5 kimlik bilgileri (Username/Password) tanımlı değil.";
+            _logger.LogWarning("Bilsoft V5 auth skipped because BilsoftV5 credentials are missing.");
             return null;
         }
 
@@ -156,8 +313,8 @@ public sealed class BilsoftV5ApiService
             const string donemPath = "/api/Auth/GirisYapDonemGetir";
             var donemPayload = new
             {
-                kullaniciAd_EPosta = _options.Username,
-                sifre = _options.Password
+                kullaniciAd_EPosta = EffectiveUsername,
+                sifre = EffectivePassword
             };
 
             using var donemContent = CreateJsonContent(donemPayload);
@@ -175,14 +332,14 @@ public sealed class BilsoftV5ApiService
             var branches = ExtractBranches(donemBody);
             _availableBranches = branches;
 
-            // BranchId seçimi: yapılandırmada doluysa onu kullan, boşsa ilk şubeyi seç
+            // BranchId seçimi: yapılandırmada/oturumda doluysa onu kullan, boşsa ilk şubeyi seç
             string? selectedBranchId = null;
             string? selectedBranchName = null;
             string? branchTaxNo = null;
 
-            if (!string.IsNullOrWhiteSpace(_options.BranchId))
+            if (!string.IsNullOrWhiteSpace(EffectiveBranchId))
             {
-                selectedBranchId = _options.BranchId;
+                selectedBranchId = EffectiveBranchId;
                 var matched = branches.FirstOrDefault(b =>
                     string.Equals(b.BranchId, selectedBranchId, StringComparison.OrdinalIgnoreCase));
                 selectedBranchName = matched?.BranchName;
@@ -202,8 +359,8 @@ public sealed class BilsoftV5ApiService
                 return false;
             }
 
-            var effectiveTaxNo = !string.IsNullOrWhiteSpace(_options.TaxNo)
-                ? _options.TaxNo
+            var effectiveTaxNo = !string.IsNullOrWhiteSpace(EffectiveTaxNo)
+                ? EffectiveTaxNo
                 : (branchTaxNo ?? string.Empty);
 
             if (string.IsNullOrWhiteSpace(effectiveTaxNo))
@@ -218,8 +375,8 @@ public sealed class BilsoftV5ApiService
             var loginPayload = new
             {
                 vergino = effectiveTaxNo,
-                kullaniciAd_EPosta = _options.Username,
-                sifre = _options.Password,
+                kullaniciAd_EPosta = EffectiveUsername,
+                sifre = EffectivePassword,
                 subeId = ParseBranchIdValue(selectedBranchId)
             };
 
@@ -396,6 +553,21 @@ public sealed class BilsoftV5ApiService
         BilsoftV5BarcodeLookupRequest request,
         CancellationToken cancellationToken = default)
     {
+        if (_options.RequireRuntimeLogin && !_hasRuntimeLogin)
+        {
+            return new BilsoftV5ApiResult
+            {
+                Success = false,
+                StatusCode = (int)HttpStatusCode.Unauthorized,
+                Error = new BilsoftV5ErrorInfo
+                {
+                    StatusCode = (int)HttpStatusCode.Unauthorized,
+                    Code = "RUNTIME_LOGIN_REQUIRED",
+                    Message = "Bilsoft V5 erişimi için önce oturum açmalısınız."
+                }
+            };
+        }
+
         if (request is null || string.IsNullOrWhiteSpace(request.Barcode))
         {
             return new BilsoftV5ApiResult
@@ -471,18 +643,20 @@ public sealed class BilsoftV5ApiService
                 return valid;
         }
 
+        // Önce yapılandırılmış (BilsoftV5Options:BranchId / runtime) şube ID'sini dene
+        if (int.TryParse(EffectiveBranchId, out var configuredBranchId) && configuredBranchId > 0)
+        {
+            return new List<int> { configuredBranchId };
+        }
+
         if (string.IsNullOrWhiteSpace(_selectedBranchId))
         {
             await EnsureAccessTokenAsync(forceRefresh: false, cancellationToken);
         }
 
-        var rawBranchId = !string.IsNullOrWhiteSpace(_selectedBranchId)
-            ? _selectedBranchId
-            : _options.BranchId;
-
-        if (int.TryParse(rawBranchId, out var parsedBranchId) && parsedBranchId > 0)
+        if (int.TryParse(_selectedBranchId, out var sessionBranchId) && sessionBranchId > 0)
         {
-            return new List<int> { parsedBranchId };
+            return new List<int> { sessionBranchId };
         }
 
         return new List<int>();
@@ -1336,9 +1510,18 @@ public sealed class BilsoftV5ApiService
 
     private static StringContent CreateJsonContent(object payload)
     {
-        var json = payload is JsonElement je
-            ? je.GetRawText()
-            : JsonSerializer.Serialize(payload, SerializerOptions);
+        string json;
+        if (payload is JsonElement je)
+        {
+            json = je.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null
+                ? "{}"
+                : je.GetRawText();
+        }
+        else
+        {
+            json = JsonSerializer.Serialize(payload, SerializerOptions);
+        }
+
         return new StringContent(json, Encoding.UTF8, "application/json");
     }
 

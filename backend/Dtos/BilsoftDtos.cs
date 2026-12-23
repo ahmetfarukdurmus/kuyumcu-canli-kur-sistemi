@@ -60,6 +60,7 @@ public sealed class BilsoftInvoiceDto
     public string ParaBirimi { get; set; } = "TL";
     public string Aciklama { get; set; } = string.Empty;
     public bool SyncedToBilsoft { get; set; }
+    public bool IsBozum { get; set; }
 
     // Has Altın Analiz alanları
     public decimal HasRateAtDate { get; set; }
@@ -105,6 +106,15 @@ public sealed class SeedDemoResultDto
     public List<string> Errors { get; set; } = new();
 }
 
+public sealed class PosLockedItemRateDto
+{
+    public string Code { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public decimal Buy { get; set; }
+    public decimal Sell { get; set; }
+    public int DecimalPlaces { get; set; } = 2;
+}
+
 public sealed class PosRateLockDto
 {
     public string LockId { get; set; } = string.Empty;
@@ -117,12 +127,27 @@ public sealed class PosRateLockDto
     public decimal GramSell { get; set; }
     public decimal Ayar22Buy { get; set; }
     public decimal Ayar22Sell { get; set; }
+    public decimal CeyrekBuy { get; set; }
     public decimal CeyrekSell { get; set; }
+    public Dictionary<string, PosLockedItemRateDto> LockedItems { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed class PosScrapGoldLineDto
 {
+    /// <summary>
+    /// GRAM (Terazi Hurdası) veya SARRAFIYE (Adet Sarrafiye Bozumu)
+    /// </summary>
+    public string ScrapMode { get; set; } = "GRAM";
+
     public string Label { get; set; } = "22 Ayar Hurda";
+
+    /// <summary>
+    /// SARRAFIYE modunda kullanılan vitrin kur kodu (örn: CEYREK_ESKI, YARIM_ESKI, TAM_ESKI)
+    /// </summary>
+    public string? RateCode { get; set; }
+
+    [Range(0, 100000)]
+    public decimal Quantity { get; set; } = 1m;
 
     [Range(0, 100000)]
     public decimal Grams { get; set; }
@@ -138,20 +163,37 @@ public sealed class PosCheckoutRequest
 {
     public string? LockId { get; set; }
 
+    /// <summary>
+    /// İşlem türü: Satis | SadeceBozum | Takas
+    /// </summary>
+    public string TransactionType { get; set; } = "Satis";
+
+    /// <summary>
+    /// SARRAFIYE (Mod A: Adet + Vitrin Canlı Satış Kuru) veya GRAM (Mod B: Terazi Gram + Milyem + İşçilik)
+    /// </summary>
+    public string SaleMode { get; set; } = "GRAM";
+
+    /// <summary>
+    /// Mod A için canlı piyasa kur kodu (CEYREK_YENI, YARIM_YENI, TAM_YENI, CUMHURIYET, GREMSE, GRAM_ALTIN)
+    /// </summary>
+    public string? RateCode { get; set; }
+
+    [Range(0, 100000)]
+    public decimal Quantity { get; set; } = 1m;
+
     [Required]
     [MaxLength(160)]
     public string CustomerName { get; set; } = "Perakende Müşteri";
 
-    [Required]
     [MaxLength(160)]
-    public string ProductName { get; set; } = "22 Ayar Bilezik";
+    public string ProductName { get; set; } = string.Empty;
 
     public string? ProductCode { get; set; }
 
-    [Range(0.01, 100000)]
+    [Range(0, 100000)]
     public decimal Grams { get; set; }
 
-    [Range(0.1, 1.0)]
+    [Range(0, 1.0)]
     public decimal PurityMilyem { get; set; } = 0.916m;
 
     [Range(0, 10000000)]
@@ -162,7 +204,7 @@ public sealed class PosCheckoutRequest
 
     /// <summary>
     /// Satıcının müşteriye verdiği nihai ürün satış fiyatı (hurda düşülmeden önce).
-    /// 0 verilirse sistem otomatik (HasMaliyet + İşçilik - İskonto) hesaplar.
+    /// 0 veya null verilirse sistem seçilen moda göre otomatik hesaplar.
     /// </summary>
     public decimal? OverrideSalePriceTl { get; set; }
 
@@ -189,8 +231,10 @@ public sealed class PosCheckoutResponseDto
     public bool Success { get; set; }
     public bool BlockedByLossGuard { get; set; }
     public string Message { get; set; } = string.Empty;
+    public string TransactionType { get; set; } = "Satis";
 
     public string EvrakNo { get; set; } = string.Empty;
+    public string? BozumEvrakNo { get; set; }
     public bool SyncedToLiveBilsoft { get; set; }
     public decimal UsedHasSellRate { get; set; }
     public decimal UsedHasBuyRate { get; set; }
@@ -205,8 +249,10 @@ public sealed class PosCheckoutResponseDto
 
     public decimal PosCommissionTl { get; set; }
     public decimal NetCollectibleTl { get; set; }
+    public decimal NetPayableToCustomerTl { get; set; }
     public decimal NetProfitTl { get; set; }
     public decimal NetProfitHasGrams { get; set; }
 
     public BilsoftInvoiceDto? CreatedInvoice { get; set; }
+    public BilsoftInvoiceDto? CreatedBozumInvoice { get; set; }
 }

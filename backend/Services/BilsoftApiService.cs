@@ -714,12 +714,41 @@ public sealed class BilsoftApiService
         };
     }
 
+    private static readonly Dictionary<string, decimal> MintHasGramsByCode = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["CEYREK_YENI"] = 1.603m, // 1.75 gr × 0.916
+        ["CEYREK_ESKI"] = 1.603m,
+        ["YARIM_YENI"] = 3.206m,  // 3.50 gr × 0.916
+        ["YARIM_ESKI"] = 3.206m,
+        ["TAM_YENI"] = 6.412m,    // 7.00 gr × 0.916
+        ["TAM_ESKI"] = 6.412m,
+        ["CUMHURIYET"] = 6.610m,  // 7.216 gr × 0.916
+        ["RESAT"] = 6.610m,
+        ["GREMSE"] = 16.030m,     // 17.50 gr × 0.916
+        ["GRAM_ALTIN"] = 0.995m   // 1.00 gr × 0.995
+    };
+
     /// <summary>
-    /// FARK MODÜLÜ 2: Tezgah pazarlığı için anlık canlı kurları 60 saniye boyunca kilitler.
+    /// FARK MODÜLÜ 2: Tezgah pazarlığı için Has Altın + tüm Sarrafiye ve Gram kurlarını 60 saniye boyunca kilitler.
     /// </summary>
     public async Task<PosRateLockDto> CreatePosRateLockAsync(CancellationToken cancellationToken = default)
     {
         await _rateCacheService.EnsureLoadedAsync(cancellationToken);
+
+        var allRates = _rateCacheService.GetAllRates();
+        var lockedItems = new Dictionary<string, PosLockedItemRateDto>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var r in allRates)
+        {
+            lockedItems[r.Code] = new PosLockedItemRateDto
+            {
+                Code = r.Code,
+                Name = r.Name,
+                Buy = r.FinalBuy,
+                Sell = r.FinalSell,
+                DecimalPlaces = r.DecimalPlaces
+            };
+        }
 
         var has = _rateCacheService.GetRateByCode("HAS");
         var gram = _rateCacheService.GetRateByCode("GRAM_ALTIN");
@@ -739,7 +768,9 @@ public sealed class BilsoftApiService
             GramSell = gram?.FinalSell ?? 6192m,
             Ayar22Buy = ayar22?.FinalBuy ?? 5539m,
             Ayar22Sell = ayar22?.FinalSell ?? 5975m,
-            CeyrekSell = ceyrek?.FinalSell ?? 10200m
+            CeyrekBuy = ceyrek?.FinalBuy ?? 9875m,
+            CeyrekSell = ceyrek?.FinalSell ?? 10200m,
+            LockedItems = lockedItems
         };
 
         _memoryCache.Set($"{PosLockCachePrefix}{lockDto.LockId}", lockDto, TimeSpan.FromSeconds(75));
@@ -747,8 +778,10 @@ public sealed class BilsoftApiService
     }
 
     /// <summary>
-    /// FARK MODÜLÜ 2: 60 sn kur kilitli tezgah satışı + hurda bozum + POS komisyonu +
-    /// Zararına Satış Engeli kontrolü + Bilsoft satış faturası kesimi.
+    /// FARK MODÜLÜ 2: 60 sn kur kilitli tezgah işlemi (Satis / SadeceBozum / Takas).
+    /// - Satis: yalnızca SATIŞ (TZG-...) faturası
+    /// - SadeceBozum: yalnızca ALIŞ / BOZUM (BZM-...) faturası (satış tutarı 0)
+    /// - Takas: satılan ürün için SATIŞ (TZG-...) + alınan bozumlar için ayrı ALIŞ (BZM-...) faturası
     /// </summary>
     public async Task<PosCheckoutResponseDto> ExecutePosCheckoutAsync(
         PosCheckoutRequest request,
@@ -756,6 +789,37 @@ public sealed class BilsoftApiService
     {
         await _rateCacheService.EnsureLoadedAsync(cancellationToken);
 
+        // İşlem tipini normalize et (Satis | SadeceBozum | Takas)
+        var rawTx = (request.TransactionType ?? string.Empty).Trim().ToUpperInvariant();
+        string transactionType;
+        if (rawTx is "SADECEBOZUM" or "SADECE_BOZUM" or "BOZUM" or "ALIS")
+        {
+            transactionType = "SadeceBozum";
+        }
+        else if (rawTx == "TAKAS")
+        {
+            transactionType = "Takas";
+        }
+        else if (rawTx == "SATIS")
+        {
+            transactionType = "Satis";
+        }
+        else
+        {
+            var hasAnyScrap = (request.ScrapLines ?? new List<PosScrapGoldLineDto>())
+                .Any(l => string.Equals(l.ScrapMode, "SARRAFIYE", StringComparison.OrdinalIgnoreCase)
+                    ? l.Quantity > 0m
+                    : l.Grams > 0m);
+            transactionType = hasAnyScrap ? "Takas" : "Satis";
+        }
+
+        var isSadeceBozum = transactionType == "SadeceBozum";
+        var isTakas = transactionType == "Takas";
+        var customerName = string.IsNullOrWhiteSpace(request.CustomerName)
+            ? "Perakende Müşteri"
+            : request.CustomerName.Trim();
+
+        PosRateLockDto? activeLock = null;
         decimal hasBuy;
         decimal hasSell;
 
@@ -769,10 +833,12 @@ public sealed class BilsoftApiService
                 {
                     Success = false,
                     BlockedByLossGuard = false,
+                    TransactionType = transactionType,
                     Message = "60 saniyelik kur kilidinin süresi doldu! Lütfen yeni kur kilidi alıp tekrar deneyin."
                 };
             }
 
+            activeLock = locked;
             hasBuy = locked.HasBuy;
             hasSell = locked.HasSell;
         }
@@ -783,38 +849,274 @@ public sealed class BilsoftApiService
             hasSell = liveHas?.FinalSell ?? 6133m;
         }
 
-        // 1. Satılan ürünün saf Has Altın maliyeti
-        var pureGoldSold = Math.Round(request.Grams * request.PurityMilyem, 4);
-        var productGoldCostTl = Math.Round(pureGoldSold * hasSell, 2);
+        (decimal Buy, decimal Sell) ResolveItemRate(string? code)
+        {
+            if (!string.IsNullOrWhiteSpace(code))
+            {
+                if (activeLock?.LockedItems is not null &&
+                    activeLock.LockedItems.TryGetValue(code, out var lockedRate))
+                {
+                    return (lockedRate.Buy, lockedRate.Sell);
+                }
 
-        var calculatedGross = Math.Max(0m, Math.Round(productGoldCostTl + request.LaborFeeTl - request.DiscountTl, 2));
+                var live = _rateCacheService.GetRateByCode(code);
+                if (live is not null)
+                {
+                    return (live.FinalBuy, live.FinalSell);
+                }
+            }
+
+            return (hasBuy, hasSell);
+        }
+
+        // 1. Müşteriden alınan hurda / sarrafiye bozum kalemlerini hesapla (SadeceBozum ve Takas modlarında)
+        decimal scrapPureHasGrams = 0m;
+        decimal scrapDeductionTl = 0m;
+        decimal bozumTotalQuantity = 0m;
+        string? preferredBozumStockCode = null;
+        var scrapBozumDescParts = new List<string>();
+
+        if (isSadeceBozum || isTakas)
+        {
+            foreach (var line in request.ScrapLines ?? new List<PosScrapGoldLineDto>())
+            {
+                var isScrapSarrafiye = string.Equals(line.ScrapMode, "SARRAFIYE", StringComparison.OrdinalIgnoreCase);
+                if (isScrapSarrafiye)
+                {
+                    if (line.Quantity <= 0m || string.IsNullOrWhiteSpace(line.RateCode)) continue;
+                    var code = line.RateCode.Trim().ToUpperInvariant();
+                    var (unitVitrinBuy, _) = ResolveItemRate(code);
+                    var unitHas = MintHasGramsByCode.TryGetValue(code, out var stdHas) ? stdHas : 1.603m;
+
+                    var lineHas = Math.Round(line.Quantity * unitHas, 4);
+                    var lineTl = Math.Round(line.Quantity * unitVitrinBuy, 2);
+                    scrapPureHasGrams += lineHas;
+                    scrapDeductionTl += lineTl;
+                    bozumTotalQuantity += line.Quantity;
+                    preferredBozumStockCode ??= InferBozumStockCode(code);
+                    scrapBozumDescParts.Add($"{line.Quantity:0.##} Adet {line.Label} ({lineTl:N2} ₺ • {lineHas:N3} gr Has)");
+                }
+                else
+                {
+                    if (line.Grams <= 0m || line.Milyem <= 0m) continue;
+                    var lineHas = Math.Round(line.Grams * line.Milyem, 4);
+                    var lineTl = Math.Round(lineHas * hasBuy, 2);
+                    scrapPureHasGrams += lineHas;
+                    scrapDeductionTl += lineTl;
+                    bozumTotalQuantity += line.Grams;
+                    preferredBozumStockCode ??= "KYM-22BLZ";
+                    scrapBozumDescParts.Add($"{line.Grams:N2} gr {line.Label} ({line.Milyem:0.000} • {lineTl:N2} ₺ • {lineHas:N3} gr Has)");
+                }
+            }
+        }
+
+        scrapPureHasGrams = Math.Round(scrapPureHasGrams, 4);
+        scrapDeductionTl = Math.Round(scrapDeductionTl, 2);
+        var trNow = DateTime.UtcNow.AddHours(3);
+
+        // ================= MOD 2: SADECE BOZUM (MÜŞTERİDEN ALIŞ) =================
+        if (isSadeceBozum)
+        {
+            if (scrapDeductionTl <= 0m || scrapPureHasGrams <= 0m)
+            {
+                return new PosCheckoutResponseDto
+                {
+                    Success = false,
+                    BlockedByLossGuard = false,
+                    TransactionType = transactionType,
+                    Message = "Sadece Bozum işlemi için en az bir geçerli hurda veya sarrafiye bozum kalemi girilmelidir."
+                };
+            }
+
+            var bozumPaymentLabel = string.Equals(request.PaymentMethod, "HAVALE", StringComparison.OrdinalIgnoreCase)
+                ? "Havale / EFT"
+                : "Nakit";
+            var bozumEvrakNo = $"BZM-{trNow:yyyyMMdd-HHmmss}";
+
+            var bozumRecord = new BilsoftInvoiceRecord
+            {
+                EvrakNo = bozumEvrakNo,
+                FaturaTuru = "ALIS",
+                Unvan = customerName,
+                FatTarih = DateTime.UtcNow,
+                Toplam = scrapDeductionTl,
+                Kdv = 0m,
+                GToplam = scrapDeductionTl,
+                Maliyet = scrapDeductionTl,
+                OdemeSekli = bozumPaymentLabel,
+                ParaBirimi = "TL",
+                Aciklama = $"BOZUM (Müşteriden Alış): {string.Join(" + ", scrapBozumDescParts)} | Kasaya Giren Has: {scrapPureHasGrams:N3} gr • Has Alış: {hasBuy:N2} ₺",
+                HasRateAtDate = hasBuy
+            };
+
+            var bozumToken = await TryEnsureTokenAsync(cancellationToken);
+            bool bozumSyncedLive = false;
+            if (!string.IsNullOrEmpty(bozumToken))
+            {
+                var liveCtx = await ResolveLiveBilsoftContextAsync(bozumToken, cancellationToken);
+                var (externalId, liveError) = await PostInvoiceToLiveBilsoftAsync(
+                    bozumToken,
+                    bozumRecord,
+                    liveCtx,
+                    preferredBozumStockCode ?? "KYM-22BLZ",
+                    Math.Max(1m, bozumTotalQuantity),
+                    cancellationToken);
+
+                if (!externalId.HasValue)
+                {
+                    return new PosCheckoutResponseDto
+                    {
+                        Success = false,
+                        BlockedByLossGuard = false,
+                        TransactionType = transactionType,
+                        SyncedToLiveBilsoft = false,
+                        Message = $"Canlı Bilsoft V4 bozum (ALIŞ) kaydı reddedildi: {liveError ?? "Bilinmeyen API hatası"}",
+                        UsedHasSellRate = hasSell,
+                        UsedHasBuyRate = hasBuy,
+                        ScrapTotalPureHasGrams = scrapPureHasGrams,
+                        ScrapDeductionTl = scrapDeductionTl,
+                        NetPayableToCustomerTl = scrapDeductionTl
+                    };
+                }
+
+                bozumRecord.ExternalId = externalId;
+                bozumRecord.SyncedToBilsoft = true;
+                bozumSyncedLive = true;
+            }
+
+            using (var bozumScope = _scopeFactory.CreateScope())
+            {
+                var bozumDb = bozumScope.ServiceProvider.GetRequiredService<AppDbContext>();
+                bozumDb.BilsoftInvoices.Add(bozumRecord);
+                await bozumDb.SaveChangesAsync(cancellationToken);
+            }
+
+            var bozumDto = MapInvoiceDto(bozumRecord);
+            bozumDto.IsBozum = true;
+            bozumDto.HasRateAtDate = hasBuy;
+            bozumDto.HasEquivalentGrams = hasBuy > 0m ? Math.Round(bozumDto.GToplam / hasBuy, 3) : Math.Round(scrapPureHasGrams, 3);
+            bozumDto.SignedTl = -bozumDto.GToplam;
+            bozumDto.SignedHasGrams = -bozumDto.HasEquivalentGrams;
+
+            return new PosCheckoutResponseDto
+            {
+                Success = true,
+                BlockedByLossGuard = false,
+                TransactionType = transactionType,
+                Message = bozumSyncedLive
+                    ? $"Bozum (Müşteriden Alış) onaylandı ve {bozumEvrakNo} evrak numarasıyla canlı Bilsoft V4 hesabına ALIŞ faturası olarak işlendi."
+                    : $"Bozum (Müşteriden Alış) onaylandı ve {bozumEvrakNo} evrak numarasıyla Bilsoft ayna muhasebe defterine ALIŞ faturası olarak işlendi.",
+                EvrakNo = bozumEvrakNo,
+                BozumEvrakNo = bozumEvrakNo,
+                SyncedToLiveBilsoft = bozumSyncedLive,
+                UsedHasSellRate = hasSell,
+                UsedHasBuyRate = hasBuy,
+                PureGoldGramsSold = 0m,
+                ProductGoldCostTl = 0m,
+                MinimumAllowedSaleTl = 0m,
+                GrossSalePriceTl = 0m,
+                ScrapTotalPureHasGrams = scrapPureHasGrams,
+                ScrapDeductionTl = scrapDeductionTl,
+                PosCommissionTl = 0m,
+                NetCollectibleTl = 0m,
+                NetPayableToCustomerTl = scrapDeductionTl,
+                NetProfitTl = 0m,
+                NetProfitHasGrams = 0m,
+                CreatedInvoice = bozumDto,
+                CreatedBozumInvoice = bozumDto
+            };
+        }
+
+        // ================= MOD 1 (SATIŞ) VE MOD 3 (TAKAS: SATIŞ + BOZUM) =================
+        if (isTakas && (scrapDeductionTl <= 0m || scrapPureHasGrams <= 0m))
+        {
+            return new PosCheckoutResponseDto
+            {
+                Success = false,
+                BlockedByLossGuard = false,
+                TransactionType = transactionType,
+                Message = "Takas (Satış + Bozum) modu için en az bir hurda veya sarrafiye bozum satırı girilmelidir. Bozum yoksa Satış modunu kullanın."
+            };
+        }
+
+        var isSarrafiyeMode = string.Equals(request.SaleMode, "SARRAFIYE", StringComparison.OrdinalIgnoreCase);
+        var productName = string.IsNullOrWhiteSpace(request.ProductName)
+            ? (isSarrafiyeMode ? "Sarrafiye Altın" : "Kuyumcu Satış Ürünü")
+            : request.ProductName.Trim();
+
+        decimal pureGoldSold;
+        decimal productGoldCostTl;
+        decimal calculatedGross;
+        decimal invoiceQuantity;
+        string itemDetailText;
+
+        if (isSarrafiyeMode)
+        {
+            var qty = request.Quantity > 0m ? request.Quantity : 0m;
+            if (qty <= 0m)
+            {
+                return new PosCheckoutResponseDto
+                {
+                    Success = false,
+                    TransactionType = transactionType,
+                    Message = "Sarrafiye satışı için geçerli bir adet girilmelidir."
+                };
+            }
+
+            var rateCode = string.IsNullOrWhiteSpace(request.RateCode) ? "CEYREK_YENI" : request.RateCode.Trim().ToUpperInvariant();
+            var (_, unitVitrinSell) = ResolveItemRate(rateCode);
+            var mintHasPerUnit = MintHasGramsByCode.TryGetValue(rateCode, out var stdHas)
+                ? stdHas
+                : Math.Round((request.Grams > 0m ? request.Grams : 1.75m) * (request.PurityMilyem > 0m ? request.PurityMilyem : 0.916m), 4);
+
+            pureGoldSold = Math.Round(qty * mintHasPerUnit, 4);
+            productGoldCostTl = Math.Round(pureGoldSold * hasSell, 2);
+            calculatedGross = Math.Max(0m, Math.Round((qty * unitVitrinSell) - request.DiscountTl, 2));
+            invoiceQuantity = qty;
+            itemDetailText = $"{productName} ({qty:0.##} Adet × {unitVitrinSell:N2} ₺ • {pureGoldSold:N3} gr Has)";
+        }
+        else
+        {
+            var gr = request.Grams > 0m ? request.Grams : 0m;
+            var milyem = request.PurityMilyem > 0m ? request.PurityMilyem : 0.916m;
+            if (gr <= 0m)
+            {
+                return new PosCheckoutResponseDto
+                {
+                    Success = false,
+                    TransactionType = transactionType,
+                    Message = "Terazili takı satışı için geçerli bir gramaj girilmelidir."
+                };
+            }
+
+            pureGoldSold = Math.Round(gr * milyem, 4);
+            productGoldCostTl = Math.Round(pureGoldSold * hasSell, 2);
+            calculatedGross = Math.Max(0m, Math.Round(productGoldCostTl + request.LaborFeeTl - request.DiscountTl, 2));
+            invoiceQuantity = gr;
+            itemDetailText = $"{productName} ({gr:N2} gr • {milyem:0.000} milyem • İşçilik: {request.LaborFeeTl:N2} ₺)";
+        }
+
         var grossSalePriceTl = request.OverrideSalePriceTl.HasValue && request.OverrideSalePriceTl.Value > 0m
             ? Math.Round(request.OverrideSalePriceTl.Value, 2)
             : calculatedGross;
 
-        // 2. Müşterinin getirdiği hurda altın bozumu (22 ayar 0.916, 18 ayar 0.750, 14 ayar 0.585 vb.)
-        var validScraps = (request.ScrapLines ?? new List<PosScrapGoldLineDto>())
-            .Where(l => l.Grams > 0m && l.Milyem > 0m)
-            .ToList();
+        // 2. Ödeme tipi, Takas farkı (Tahsil edilecek / Müşteriye ödenecek) ve POS komisyonu
+        var rawNetDiff = Math.Round(grossSalePriceTl - scrapDeductionTl, 2);
+        var netCollectibleTl = rawNetDiff > 0m ? rawNetDiff : 0m;
+        var netPayableToCustomerTl = rawNetDiff < 0m ? Math.Abs(rawNetDiff) : 0m;
 
-        var scrapPureHasGrams = Math.Round(validScraps.Sum(l => l.Grams * l.Milyem), 4);
-        var scrapDeductionTl = Math.Round(scrapPureHasGrams * hasBuy, 2);
-
-        // 3. Ödeme tipi ve POS komisyonu
-        var baseCollectible = Math.Max(0m, grossSalePriceTl - scrapDeductionTl);
-        var posCommissionRate = request.PaymentMethod.StartsWith("KART", StringComparison.OrdinalIgnoreCase)
+        var posCommissionRate = netCollectibleTl > 0m &&
+                                request.PaymentMethod.StartsWith("KART", StringComparison.OrdinalIgnoreCase)
             ? request.PosCommissionPercent
             : 0m;
-        var posCommissionTl = Math.Round(baseCollectible * (posCommissionRate / 100m), 2);
-        var netCollectibleTl = Math.Round(baseCollectible, 2);
+        var posCommissionTl = Math.Round(netCollectibleTl * (posCommissionRate / 100m), 2);
 
-        // Kuyumcunun eline net geçen değer (ürün satış fiyatı - POS banka komisyon kesintisi)
         var effectiveNetRevenueTl = grossSalePriceTl - posCommissionTl;
         var minimumAllowedSaleTl = Math.Round(productGoldCostTl * (1m + request.MinMarginPercent / 100m), 2);
         var netProfitTl = Math.Round(effectiveNetRevenueTl - productGoldCostTl, 2);
         var netProfitHasGrams = hasSell > 0m ? Math.Round(netProfitTl / hasSell, 3) : 0m;
 
-        // 4. ZARARINA SATIŞ ENGELİ
+        // 3. ZARARINA SATIŞ ENGELİ
         if (effectiveNetRevenueTl < minimumAllowedSaleTl)
         {
             var shortage = Math.Round(minimumAllowedSaleTl - effectiveNetRevenueTl, 2);
@@ -822,6 +1124,7 @@ public sealed class BilsoftApiService
             {
                 Success = false,
                 BlockedByLossGuard = true,
+                TransactionType = transactionType,
                 Message = $"ZARARINA SATIŞ ENGELİ: POS komisyonu düşüldükten sonraki net satış ({effectiveNetRevenueTl:N2} ₺), minimum %{request.MinMarginPercent:N1} marjlı taban fiyatın ({minimumAllowedSaleTl:N2} ₺) {shortage:N2} ₺ altında kalıyor!",
                 UsedHasSellRate = hasSell,
                 UsedHasBuyRate = hasBuy,
@@ -833,30 +1136,33 @@ public sealed class BilsoftApiService
                 ScrapDeductionTl = scrapDeductionTl,
                 PosCommissionTl = posCommissionTl,
                 NetCollectibleTl = netCollectibleTl,
+                NetPayableToCustomerTl = netPayableToCustomerTl,
                 NetProfitTl = netProfitTl,
                 NetProfitHasGrams = netProfitHasGrams
             };
         }
 
-        // 5. Bilsoft Satış Faturası oluştur
+        // 4. Satış faturası (TZG-...) ve Takas ise ayrı Bozum Alış faturası (BZM-...) oluştur
         var paymentLabel = request.PaymentMethod.ToUpperInvariant() switch
         {
             "HAVALE" => "Havale / EFT",
-            "KART_TEK" => $"Kredi Kartı Tek Çekim (%{posCommissionRate:0.##} POS)",
-            "KART_TAKSIT" => $"Kredi Kartı Taksitli (%{posCommissionRate:0.##} POS)",
+            "KART_TEK" when netCollectibleTl > 0m => $"Kredi Kartı Tek Çekim (%{posCommissionRate:0.##} POS)",
+            "KART_TAKSIT" when netCollectibleTl > 0m => $"Kredi Kartı Taksitli (%{posCommissionRate:0.##} POS)",
             _ => "Nakit"
         };
 
-        var scrapSummary = validScraps.Count > 0
-            ? $" | Hurda Takas: {scrapPureHasGrams:N3} gr Has (-{scrapDeductionTl:N2} ₺)"
+        var saleEvrakNo = $"TZG-{trNow:yyyyMMdd-HHmmss}";
+        string? takasBozumEvrakNo = isTakas ? $"BZM-{trNow:yyyyMMdd-HHmmss}" : null;
+
+        var takasLinkNote = isTakas
+            ? $" | Takas Bağlantılı Bozum: {takasBozumEvrakNo} (-{scrapDeductionTl:N2} ₺)"
             : string.Empty;
 
-        var evrakNo = $"TZG-{DateTime.UtcNow.AddHours(3):yyyyMMdd-HHmmss}";
         var invoiceRecord = new BilsoftInvoiceRecord
         {
-            EvrakNo = evrakNo,
+            EvrakNo = saleEvrakNo,
             FaturaTuru = "SATIS",
-            Unvan = string.IsNullOrWhiteSpace(request.CustomerName) ? "Perakende Müşteri" : request.CustomerName.Trim(),
+            Unvan = customerName,
             FatTarih = DateTime.UtcNow,
             Toplam = grossSalePriceTl,
             Kdv = 0m,
@@ -864,9 +1170,33 @@ public sealed class BilsoftApiService
             Maliyet = productGoldCostTl,
             OdemeSekli = paymentLabel,
             ParaBirimi = "TL",
-            Aciklama = $"{request.ProductName} ({request.Grams:N2} gr • {request.PurityMilyem:0.000} milyem • İşçilik: {request.LaborFeeTl:N2} ₺){scrapSummary} | Kilitli Has: {hasSell:N2} ₺",
+            Aciklama = $"{itemDetailText}{takasLinkNote} | Kilitli Has: {hasSell:N2} ₺",
             HasRateAtDate = hasSell
         };
+
+        BilsoftInvoiceRecord? takasBozumRecord = null;
+        if (isTakas && takasBozumEvrakNo is not null)
+        {
+            var bozumPayMode = netPayableToCustomerTl > 0m
+                ? (string.Equals(request.PaymentMethod, "HAVALE", StringComparison.OrdinalIgnoreCase) ? "Havale / EFT" : "Nakit")
+                : "Takas Mahsup";
+
+            takasBozumRecord = new BilsoftInvoiceRecord
+            {
+                EvrakNo = takasBozumEvrakNo,
+                FaturaTuru = "ALIS",
+                Unvan = customerName,
+                FatTarih = DateTime.UtcNow,
+                Toplam = scrapDeductionTl,
+                Kdv = 0m,
+                GToplam = scrapDeductionTl,
+                Maliyet = scrapDeductionTl,
+                OdemeSekli = bozumPayMode,
+                ParaBirimi = "TL",
+                Aciklama = $"BOZUM (Takas Alışı • {saleEvrakNo}): {string.Join(" + ", scrapBozumDescParts)} | Kasaya Giren Has: {scrapPureHasGrams:N3} gr • Has Alış: {hasBuy:N2} ₺",
+                HasRateAtDate = hasBuy
+            };
+        }
 
         var token = await TryEnsureTokenAsync(cancellationToken);
         bool syncedLive = false;
@@ -878,7 +1208,7 @@ public sealed class BilsoftApiService
                 invoiceRecord,
                 liveCtx,
                 request.ProductCode,
-                Math.Max(1m, request.Grams),
+                Math.Max(1m, invoiceQuantity),
                 cancellationToken);
 
             if (!externalId.HasValue)
@@ -887,8 +1217,9 @@ public sealed class BilsoftApiService
                 {
                     Success = false,
                     BlockedByLossGuard = false,
+                    TransactionType = transactionType,
                     SyncedToLiveBilsoft = false,
-                    Message = $"Canlı Bilsoft V4 fatura kaydı reddedildi: {liveError ?? "Bilinmeyen API hatası"}",
+                    Message = $"Canlı Bilsoft V4 satış faturası reddedildi: {liveError ?? "Bilinmeyen API hatası"}",
                     UsedHasSellRate = hasSell,
                     UsedHasBuyRate = hasBuy,
                     PureGoldGramsSold = pureGoldSold,
@@ -899,6 +1230,7 @@ public sealed class BilsoftApiService
                     ScrapDeductionTl = scrapDeductionTl,
                     PosCommissionTl = posCommissionTl,
                     NetCollectibleTl = netCollectibleTl,
+                    NetPayableToCustomerTl = netPayableToCustomerTl,
                     NetProfitTl = netProfitTl,
                     NetProfitHasGrams = netProfitHasGrams
                 };
@@ -906,28 +1238,105 @@ public sealed class BilsoftApiService
 
             invoiceRecord.ExternalId = externalId;
             invoiceRecord.SyncedToBilsoft = true;
+
+            if (takasBozumRecord is not null)
+            {
+                var (bozumExternalId, bozumErr) = await PostInvoiceToLiveBilsoftAsync(
+                    token,
+                    takasBozumRecord,
+                    liveCtx,
+                    preferredBozumStockCode ?? "KYM-22BLZ",
+                    Math.Max(1m, bozumTotalQuantity),
+                    cancellationToken);
+
+                if (!bozumExternalId.HasValue)
+                {
+                    // Satış faturası Bilsoft'a geçti; yerel DB'ye de kaydet ve kullanıcıya bozum kaydı hatasını bildir
+                    using var partialScope = _scopeFactory.CreateScope();
+                    var partialDb = partialScope.ServiceProvider.GetRequiredService<AppDbContext>();
+                    partialDb.BilsoftInvoices.Add(invoiceRecord);
+                    await partialDb.SaveChangesAsync(cancellationToken);
+
+                    return new PosCheckoutResponseDto
+                    {
+                        Success = false,
+                        BlockedByLossGuard = false,
+                        TransactionType = transactionType,
+                        SyncedToLiveBilsoft = false,
+                        EvrakNo = saleEvrakNo,
+                        Message = $"Satış faturası ({saleEvrakNo}) Bilsoft'a işlendi ancak Takas Bozum (ALIŞ) kaydı reddedildi: {bozumErr ?? "Bilinmeyen API hatası"}",
+                        UsedHasSellRate = hasSell,
+                        UsedHasBuyRate = hasBuy,
+                        PureGoldGramsSold = pureGoldSold,
+                        ProductGoldCostTl = productGoldCostTl,
+                        MinimumAllowedSaleTl = minimumAllowedSaleTl,
+                        GrossSalePriceTl = grossSalePriceTl,
+                        ScrapTotalPureHasGrams = scrapPureHasGrams,
+                        ScrapDeductionTl = scrapDeductionTl,
+                        PosCommissionTl = posCommissionTl,
+                        NetCollectibleTl = netCollectibleTl,
+                        NetPayableToCustomerTl = netPayableToCustomerTl,
+                        NetProfitTl = netProfitTl,
+                        NetProfitHasGrams = netProfitHasGrams
+                    };
+                }
+
+                takasBozumRecord.ExternalId = bozumExternalId;
+                takasBozumRecord.SyncedToBilsoft = true;
+            }
+
             syncedLive = true;
         }
 
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         db.BilsoftInvoices.Add(invoiceRecord);
+        if (takasBozumRecord is not null)
+        {
+            db.BilsoftInvoices.Add(takasBozumRecord);
+        }
         await db.SaveChangesAsync(cancellationToken);
 
         var createdDto = MapInvoiceDto(invoiceRecord);
+        createdDto.IsBozum = false;
         createdDto.HasRateAtDate = hasSell;
         createdDto.HasEquivalentGrams = hasSell > 0m ? Math.Round(createdDto.GToplam / hasSell, 3) : 0m;
         createdDto.SignedTl = createdDto.GToplam;
         createdDto.SignedHasGrams = createdDto.HasEquivalentGrams;
 
+        BilsoftInvoiceDto? createdBozumDto = null;
+        if (takasBozumRecord is not null)
+        {
+            createdBozumDto = MapInvoiceDto(takasBozumRecord);
+            createdBozumDto.IsBozum = true;
+            createdBozumDto.HasRateAtDate = hasBuy;
+            createdBozumDto.HasEquivalentGrams = hasBuy > 0m ? Math.Round(createdBozumDto.GToplam / hasBuy, 3) : Math.Round(scrapPureHasGrams, 3);
+            createdBozumDto.SignedTl = -createdBozumDto.GToplam;
+            createdBozumDto.SignedHasGrams = -createdBozumDto.HasEquivalentGrams;
+        }
+
+        string successMessage;
+        if (isTakas)
+        {
+            successMessage = syncedLive
+                ? $"Takas onaylandı! Satış ({saleEvrakNo}) ve Bozum Alış ({takasBozumEvrakNo}) ayrı faturalar olarak canlı Bilsoft V4 hesabına işlendi."
+                : $"Takas onaylandı! Satış ({saleEvrakNo}) ve Bozum Alış ({takasBozumEvrakNo}) ayrı faturalar olarak Bilsoft ayna defterine işlendi.";
+        }
+        else
+        {
+            successMessage = syncedLive
+                ? $"Satış onaylandı ve {saleEvrakNo} evrak numarasıyla canlı Bilsoft V4 hesabına işlendi."
+                : $"Satış onaylandı ve {saleEvrakNo} evrak numarasıyla Bilsoft ayna muhasebe defterine işlendi.";
+        }
+
         return new PosCheckoutResponseDto
         {
             Success = true,
             BlockedByLossGuard = false,
-            Message = syncedLive
-                ? $"Satış onaylandı ve {evrakNo} evrak numarasıyla canlı Bilsoft V4 hesabına işlendi."
-                : $"Satış onaylandı ve {evrakNo} evrak numarasıyla Bilsoft ayna muhasebe defterine işlendi.",
-            EvrakNo = evrakNo,
+            TransactionType = transactionType,
+            Message = successMessage,
+            EvrakNo = saleEvrakNo,
+            BozumEvrakNo = takasBozumEvrakNo,
             SyncedToLiveBilsoft = syncedLive,
             UsedHasSellRate = hasSell,
             UsedHasBuyRate = hasBuy,
@@ -939,10 +1348,33 @@ public sealed class BilsoftApiService
             ScrapDeductionTl = scrapDeductionTl,
             PosCommissionTl = posCommissionTl,
             NetCollectibleTl = netCollectibleTl,
+            NetPayableToCustomerTl = netPayableToCustomerTl,
             NetProfitTl = netProfitTl,
             NetProfitHasGrams = netProfitHasGrams,
-            CreatedInvoice = createdDto
+            CreatedInvoice = createdDto,
+            CreatedBozumInvoice = createdBozumDto
         };
+    }
+
+    private static string InferBozumStockCode(string rateCode) => rateCode.ToUpperInvariant() switch
+    {
+        "CEYREK_ESKI" or "CEYREK_YENI" => "KYM-CEYREK",
+        "CUMHURIYET" or "RESAT" => "KYM-ATA",
+        "GRAM_ALTIN" => "KYM-24GR",
+        _ => "KYM-22BLZ"
+    };
+
+    private static bool IsBozumRecord(string? evrakNo, string? faturaTuru, string? aciklama)
+    {
+        if (!string.IsNullOrWhiteSpace(evrakNo) &&
+            evrakNo.Trim().StartsWith("BZM-", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return string.Equals(faturaTuru, "ALIS", StringComparison.OrdinalIgnoreCase) &&
+               !string.IsNullOrWhiteSpace(aciklama) &&
+               aciklama.Contains("BOZUM", StringComparison.OrdinalIgnoreCase);
     }
 
     // ==================== BILSOFT V4 LIVE HTTP HELPERS ====================
@@ -1570,23 +2002,58 @@ public sealed class BilsoftApiService
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         var hasHistory = await GetHasPriceHistoryAsync(db, cancellationToken);
 
+        // Yerel veritabanında kayıtlı (POS / Seed) faturaların kilitli Has kurunu evrak no ile eşleştir
+        var localHasRates = await db.BilsoftInvoices
+            .AsNoTracking()
+            .Where(i => i.HasRateAtDate.HasValue && i.HasRateAtDate.Value > 0m)
+            .Select(i => new { i.EvrakNo, Rate = i.HasRateAtDate!.Value })
+            .ToListAsync(cancellationToken);
+
+        var localRateMap = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in localHasRates)
+        {
+            if (!string.IsNullOrWhiteSpace(item.EvrakNo) && !localRateMap.ContainsKey(item.EvrakNo))
+            {
+                localRateMap[item.EvrakNo] = item.Rate;
+            }
+        }
+
         var liveHas = _rateCacheService.GetRateByCode("HAS");
         var fallbackHasSell = liveHas?.FinalSell > 0m ? liveHas.FinalSell : 6133.00m;
+        var fallbackHasBuy = liveHas?.FinalBuy > 0m ? liveHas.FinalBuy : 6079.00m;
 
         foreach (var inv in invoices)
         {
+            inv.IsBozum = IsBozumRecord(inv.EvrakNo, inv.FaturaTuru, inv.Aciklama);
+
+            if (inv.HasRateAtDate <= 0m &&
+                !string.IsNullOrWhiteSpace(inv.EvrakNo) &&
+                localRateMap.TryGetValue(inv.EvrakNo, out var savedRate))
+            {
+                inv.HasRateAtDate = savedRate;
+            }
+
             if (inv.HasRateAtDate <= 0m)
             {
                 if (hasHistory.Count > 0)
                 {
                     var nearest = hasHistory.MinBy(p => Math.Abs((p.RecordedAt - inv.FatTarih).TotalMinutes));
-                    inv.HasRateAtDate = nearest is not null && nearest.FinalSell > 0m
-                        ? nearest.FinalSell
-                        : fallbackHasSell;
+                    if (inv.IsBozum)
+                    {
+                        inv.HasRateAtDate = nearest is not null && nearest.FinalBuy > 0m
+                            ? nearest.FinalBuy
+                            : fallbackHasBuy;
+                    }
+                    else
+                    {
+                        inv.HasRateAtDate = nearest is not null && nearest.FinalSell > 0m
+                            ? nearest.FinalSell
+                            : fallbackHasSell;
+                    }
                 }
                 else
                 {
-                    inv.HasRateAtDate = fallbackHasSell;
+                    inv.HasRateAtDate = inv.IsBozum ? fallbackHasBuy : fallbackHasSell;
                 }
             }
 
@@ -1674,6 +2141,7 @@ public sealed class BilsoftApiService
         ParaBirimi = r.ParaBirimi,
         Aciklama = r.Aciklama,
         SyncedToBilsoft = r.SyncedToBilsoft,
+        IsBozum = IsBozumRecord(r.EvrakNo, r.FaturaTuru, r.Aciklama),
         HasRateAtDate = r.HasRateAtDate ?? 0m
     };
 

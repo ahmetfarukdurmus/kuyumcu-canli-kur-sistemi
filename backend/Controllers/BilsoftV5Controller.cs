@@ -15,10 +15,12 @@ namespace KuyumcuKur.Api.Controllers;
 public sealed class BilsoftV5Controller : ControllerBase
 {
     private readonly BilsoftV5ApiService _v5Service;
+    private readonly BilsoftV5PosService _v5PosService;
 
-    public BilsoftV5Controller(BilsoftV5ApiService v5Service)
+    public BilsoftV5Controller(BilsoftV5ApiService v5Service, BilsoftV5PosService v5PosService)
     {
         _v5Service = v5Service;
+        _v5PosService = v5PosService;
     }
 
     /// <summary>
@@ -29,6 +31,9 @@ public sealed class BilsoftV5Controller : ControllerBase
     public async Task<ActionResult<BilsoftV5TestResponseDto>> TestConnection(CancellationToken cancellationToken)
     {
         var result = await _v5Service.RunConnectionTestAsync(cancellationToken);
+        if (!result.Success && !result.Auth.Connected && result.Auth.RequireRuntimeLogin)
+            return Unauthorized(result);
+
         return Ok(result);
     }
 
@@ -39,6 +44,30 @@ public sealed class BilsoftV5Controller : ControllerBase
     public ActionResult<BilsoftV5AuthStateDto> GetStatus()
     {
         return Ok(_v5Service.GetAuthState());
+    }
+
+    /// <summary>
+    /// Runtime Bilsoft V5 girişi (kimlik bilgilerini diske yazmadan yalnızca bellek içi oturumda doğrular; token/şifre dönmez).
+    /// </summary>
+    [HttpPost("auth/login")]
+    public async Task<ActionResult<BilsoftV5AuthActionResponseDto>> Login(
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] BilsoftV5LoginRequest? request = null,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await _v5Service.LoginRuntimeAsync(request, cancellationToken);
+        if (!result.Success)
+            return Unauthorized(result);
+
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Bilsoft V5 bellek içi oturumunu ve tokenları temizler.
+    /// </summary>
+    [HttpPost("auth/logout")]
+    public async Task<ActionResult<BilsoftV5AuthActionResponseDto>> Logout(CancellationToken cancellationToken = default)
+    {
+        return Ok(await _v5Service.LogoutAsync(cancellationToken));
     }
 
     /// <summary>
@@ -87,8 +116,8 @@ public sealed class BilsoftV5Controller : ControllerBase
     /// </summary>
     [HttpPost("stocks/list")]
     public async Task<ActionResult<BilsoftV5ApiResult>> GetStocks(
-        [FromBody] JsonElement? payload,
-        CancellationToken cancellationToken)
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] JsonElement? payload = null,
+        CancellationToken cancellationToken = default)
     {
         return ToActionResult(await _v5Service.GetStockListAsync(payload, cancellationToken));
     }
@@ -98,8 +127,8 @@ public sealed class BilsoftV5Controller : ControllerBase
     /// </summary>
     [HttpPost("stock-categories")]
     public async Task<ActionResult<BilsoftV5ApiResult>> GetStockCategories(
-        [FromBody] JsonElement? payload,
-        CancellationToken cancellationToken)
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] JsonElement? payload = null,
+        CancellationToken cancellationToken = default)
     {
         return ToActionResult(await _v5Service.GetStockCategoryListAsync(payload, cancellationToken));
     }
@@ -109,8 +138,8 @@ public sealed class BilsoftV5Controller : ControllerBase
     /// </summary>
     [HttpPost("stock-brands")]
     public async Task<ActionResult<BilsoftV5ApiResult>> GetStockBrands(
-        [FromBody] JsonElement? payload,
-        CancellationToken cancellationToken)
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] JsonElement? payload = null,
+        CancellationToken cancellationToken = default)
     {
         return ToActionResult(await _v5Service.GetStockBrandListAsync(payload, cancellationToken));
     }
@@ -120,8 +149,8 @@ public sealed class BilsoftV5Controller : ControllerBase
     /// </summary>
     [HttpPost("stock-types")]
     public async Task<ActionResult<BilsoftV5ApiResult>> GetStockTypes(
-        [FromBody] JsonElement? payload,
-        CancellationToken cancellationToken)
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] JsonElement? payload = null,
+        CancellationToken cancellationToken = default)
     {
         return ToActionResult(await _v5Service.GetStockTypeListAsync(payload, cancellationToken));
     }
@@ -131,8 +160,8 @@ public sealed class BilsoftV5Controller : ControllerBase
     /// </summary>
     [HttpPost("stock-units")]
     public async Task<ActionResult<BilsoftV5ApiResult>> GetStockUnits(
-        [FromBody] JsonElement? payload,
-        CancellationToken cancellationToken)
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] JsonElement? payload = null,
+        CancellationToken cancellationToken = default)
     {
         return ToActionResult(await _v5Service.GetStockUnitListAsync(payload, cancellationToken));
     }
@@ -142,8 +171,8 @@ public sealed class BilsoftV5Controller : ControllerBase
     /// </summary>
     [HttpPost("currencies")]
     public async Task<ActionResult<BilsoftV5ApiResult>> GetCurrencies(
-        [FromBody] JsonElement? payload,
-        CancellationToken cancellationToken)
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] JsonElement? payload = null,
+        CancellationToken cancellationToken = default)
     {
         return ToActionResult(await _v5Service.GetCurrencyListAsync(payload, cancellationToken));
     }
@@ -153,8 +182,8 @@ public sealed class BilsoftV5Controller : ControllerBase
     /// </summary>
     [HttpPost("taxes")]
     public async Task<ActionResult<BilsoftV5ApiResult>> GetTaxes(
-        [FromBody] JsonElement? payload,
-        CancellationToken cancellationToken)
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] JsonElement? payload = null,
+        CancellationToken cancellationToken = default)
     {
         return ToActionResult(await _v5Service.GetTaxListAsync(payload, cancellationToken));
     }
@@ -254,8 +283,8 @@ public sealed class BilsoftV5Controller : ControllerBase
     /// </summary>
     [HttpPost("invoices/by-type")]
     public async Task<ActionResult<BilsoftV5ApiResult>> GetInvoiceListByType(
-        [FromBody] JsonElement? payload,
-        CancellationToken cancellationToken)
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] JsonElement? payload = null,
+        CancellationToken cancellationToken = default)
     {
         return ToActionResult(await _v5Service.GetInvoiceListByTypeAsync(payload, cancellationToken));
     }
@@ -265,8 +294,8 @@ public sealed class BilsoftV5Controller : ControllerBase
     /// </summary>
     [HttpPost("invoices/document-no")]
     public async Task<ActionResult<BilsoftV5ApiResult>> GetInvoiceDocumentNo(
-        [FromBody] JsonElement? payload,
-        CancellationToken cancellationToken)
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] JsonElement? payload = null,
+        CancellationToken cancellationToken = default)
     {
         return ToActionResult(await _v5Service.GetInvoiceDocumentNoAsync(payload, cancellationToken));
     }
@@ -297,8 +326,8 @@ public sealed class BilsoftV5Controller : ControllerBase
     /// </summary>
     [HttpPost("variants/selection-list")]
     public async Task<ActionResult<BilsoftV5ApiResult>> GetVariantSelectionList(
-        [FromBody] BilsoftV5StockVariantSelectionRequest? request,
-        CancellationToken cancellationToken)
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] BilsoftV5StockVariantSelectionRequest? request = null,
+        CancellationToken cancellationToken = default)
     {
         return ToActionResult(await _v5Service.GetStockVariantSelectionListAsync(request, cancellationToken));
     }
@@ -308,8 +337,8 @@ public sealed class BilsoftV5Controller : ControllerBase
     /// </summary>
     [HttpPost("variants/with-balance")]
     public async Task<ActionResult<BilsoftV5ApiResult>> GetVariantListWithBalance(
-        [FromBody] JsonElement? payload,
-        CancellationToken cancellationToken)
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] JsonElement? payload = null,
+        CancellationToken cancellationToken = default)
     {
         return ToActionResult(await _v5Service.GetStockVariantListWithBalanceAsync(payload, cancellationToken));
     }
@@ -319,8 +348,8 @@ public sealed class BilsoftV5Controller : ControllerBase
     /// </summary>
     [HttpPost("exchange-rates/last")]
     public async Task<ActionResult<BilsoftV5ApiResult>> GetLastExchangeRate(
-        [FromBody] JsonElement? payload,
-        CancellationToken cancellationToken)
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] JsonElement? payload = null,
+        CancellationToken cancellationToken = default)
     {
         return ToActionResult(await _v5Service.GetLastExchangeRateAsync(payload, cancellationToken));
     }
@@ -355,6 +384,66 @@ public sealed class BilsoftV5Controller : ControllerBase
         CancellationToken cancellationToken = default)
     {
         return ToActionResult(await _v5Service.GetEndOfDayReportAsync(payload, cancellationToken));
+    }
+
+    // ==================== V5 POS & HAS ANALIZ UÇLARI ====================
+
+    /// <summary>
+    /// V5 stocks/list + variants/with-balance birleşik POS stok listesi.
+    /// </summary>
+    [HttpGet("pos/stocks")]
+    public async Task<ActionResult<List<BilsoftV5PosStockDto>>> GetPosStocks(CancellationToken cancellationToken)
+    {
+        var (unauth, stocks, err) = await _v5PosService.GetPosStocksAsync(cancellationToken);
+        if (unauth) return Unauthorized(new { message = err ?? "Bilsoft V5 oturumu açık değil." });
+        return Ok(stocks);
+    }
+
+    /// <summary>
+    /// Canlı kurlardan 60 saniyelik Tezgah POS kur kilidi üretir.
+    /// </summary>
+    [HttpPost("pos/lock-rate")]
+    public async Task<ActionResult<PosRateLockDto>> LockPosRate(CancellationToken cancellationToken)
+    {
+        var (unauth, rateLock) = await _v5PosService.CreatePosRateLockAsync(cancellationToken);
+        if (unauth || rateLock is null) return Unauthorized(new { message = "Bilsoft V5 oturumu açık değil." });
+        return Ok(rateLock);
+    }
+
+    /// <summary>
+    /// V5 Tezgah POS işlemi: Satis (invoiceType 1/1), SadeceBozum (invoiceType 2/2, BZM-) veya Takas (2 ayrı V5 faturası).
+    /// </summary>
+    [HttpPost("pos/checkout")]
+    public async Task<ActionResult<PosCheckoutResponseDto>> CheckoutPos(
+        [FromBody] BilsoftV5PosCheckoutRequest request,
+        CancellationToken cancellationToken)
+    {
+        var (unauth, result) = await _v5PosService.ExecutePosCheckoutAsync(request, cancellationToken);
+        if (unauth) return Unauthorized(result);
+        if (!result.Success) return BadRequest(result);
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// V5 Satış (1) + Alış/Bozum (2) faturalarını Has Altın karşılıklarıyla döner.
+    /// </summary>
+    [HttpGet("invoices")]
+    public async Task<ActionResult<List<BilsoftInvoiceDto>>> GetV5Invoices(CancellationToken cancellationToken)
+    {
+        var (unauth, invoices) = await _v5PosService.GetInvoicesAsync(cancellationToken);
+        if (unauth) return Unauthorized(new { message = "Bilsoft V5 oturumu açık değil." });
+        return Ok(invoices);
+    }
+
+    /// <summary>
+    /// V5 faturaları üzerinden Has Altın Bazlı Gerçek Kâr / Zarar Analizi.
+    /// </summary>
+    [HttpGet("has-analysis")]
+    public async Task<ActionResult<HasProfitLossAnalysisDto>> GetV5HasAnalysis(CancellationToken cancellationToken)
+    {
+        var (unauth, analysis) = await _v5PosService.GetHasAnalysisAsync(cancellationToken);
+        if (unauth || analysis is null) return Unauthorized(new { message = "Bilsoft V5 oturumu açık değil." });
+        return Ok(analysis);
     }
 
     private ActionResult<BilsoftV5ApiResult> ToActionResult(BilsoftV5ApiResult result)

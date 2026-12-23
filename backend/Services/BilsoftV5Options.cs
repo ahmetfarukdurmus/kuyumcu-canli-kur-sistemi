@@ -9,4 +9,5 @@ public sealed class BilsoftV5Options
     public string Username { get; set; } = string.Empty;
     public string Password { get; set; } = string.Empty;
     public string BranchId { get; set; } = string.Empty;
+    public bool RequireRuntimeLogin { get; set; } = true;
 }

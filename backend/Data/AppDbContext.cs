@@ -16,6 +16,7 @@ public class AppDbContext : DbContext
     public DbSet<PriceHistory> PriceHistories => Set<PriceHistory>();
     public DbSet<BilsoftStockRecord> BilsoftStocks => Set<BilsoftStockRecord>();
     public DbSet<BilsoftInvoiceRecord> BilsoftInvoices => Set<BilsoftInvoiceRecord>();
+    public DbSet<PosSettingProfile> PosSettingProfiles => Set<PosSettingProfile>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -73,6 +74,11 @@ public class AppDbContext : DbContext
         {
             entity.HasIndex(e => e.EvrakNo).IsUnique();
             entity.HasIndex(e => e.FatTarih);
+        });
+
+        modelBuilder.Entity<PosSettingProfile>(entity =>
+        {
+            entity.HasIndex(e => e.IsDefault);
         });
     }
 }

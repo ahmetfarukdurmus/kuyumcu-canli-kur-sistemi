@@ -68,6 +68,7 @@ public static class DbSeeder
     {
         await db.Database.EnsureCreatedAsync(cancellationToken);
         await EnsureBilsoftTablesAsync(db, cancellationToken);
+        await EnsurePosSettingsTableAsync(db, cancellationToken);
 
         var providerList = providers.ToList();
 
@@ -298,6 +299,30 @@ CREATE TABLE IF NOT EXISTS bilsoft_invoices (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS ix_bilsoft_invoices_fat_tarih ON bilsoft_invoices (fat_tarih);
+", cancellationToken);
+    }
+
+    private static async Task EnsurePosSettingsTableAsync(AppDbContext db, CancellationToken cancellationToken)
+    {
+        await db.Database.ExecuteSqlRawAsync(@"
+CREATE TABLE IF NOT EXISTS pos_setting_profiles (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(150) NOT NULL,
+    provider_type VARCHAR(30) NOT NULL DEFAULT 'FizikiPOS',
+    bank_name VARCHAR(120) NOT NULL DEFAULT '',
+    host VARCHAR(200) NOT NULL DEFAULT '',
+    port INTEGER NULL,
+    username VARCHAR(160) NOT NULL DEFAULT '',
+    protected_password TEXT NOT NULL DEFAULT '',
+    protected_secret_key TEXT NOT NULL DEFAULT '',
+    bilsoft_bank_account_id INTEGER NULL,
+    invoice_prefix VARCHAR(20) NOT NULL DEFAULT 'SAT-',
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    is_default BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS ix_pos_setting_profiles_is_default ON pos_setting_profiles (is_default);
 ", cancellationToken);
     }
 

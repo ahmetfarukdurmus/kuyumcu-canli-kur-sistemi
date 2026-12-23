@@ -45,32 +45,32 @@ function CustomTooltip({ active, payload, decimalPlaces, unit }) {
   const spread = Math.max(0, sell - buy);
 
   return (
-    <div className="bg-white border border-[#E2E8F0] rounded-xl p-3.5 shadow-lg text-xs min-w-[200px]">
-      <div className="font-bold text-[#0F172A] pb-2 mb-2 border-b border-[#E2E8F0]">
+    <div className="bg-white border border-[#E4E4E7] rounded-xl p-3.5 shadow-lg text-xs min-w-[200px]">
+      <div className="font-bold text-[#010109] pb-2 mb-2 border-b border-[#E4E4E7]">
         {formatFullDateTime(row?.recordedAt)}
       </div>
       <div className="space-y-1.5 tabular-nums">
         <div className="flex items-center justify-between gap-4">
-          <span className="flex items-center gap-1.5 text-[#475569] font-medium">
-            <span className="w-2.5 h-2.5 rounded-full bg-[#16A34A]" />
+          <span className="flex items-center gap-1.5 text-[#616371] font-medium">
+            <span className="w-2.5 h-2.5 rounded-full bg-[#1EA853]" />
             Satış Fiyatı
           </span>
-          <span className="font-bold text-[#0F172A]">
+          <span className="font-bold text-[#010109]">
             {formatPrice(sell, decimalPlaces)} {unit}
           </span>
         </div>
         <div className="flex items-center justify-between gap-4">
-          <span className="flex items-center gap-1.5 text-[#475569] font-medium">
-            <span className="w-2.5 h-2.5 rounded-full bg-[#2563EB]" />
+          <span className="flex items-center gap-1.5 text-[#616371] font-medium">
+            <span className="w-2.5 h-2.5 rounded-full bg-[#023E8A]" />
             Alış Fiyatı
           </span>
-          <span className="font-bold text-[#0F172A]">
+          <span className="font-bold text-[#010109]">
             {formatPrice(buy, decimalPlaces)} {unit}
           </span>
         </div>
-        <div className="flex items-center justify-between gap-4 pt-1.5 mt-1 border-t border-[#E2E8F0]">
-          <span className="text-[#475569]">Makas Farkı</span>
-          <span className="font-semibold text-[#475569]">
+        <div className="flex items-center justify-between gap-4 pt-1.5 mt-1 border-t border-[#E4E4E7]">
+          <span className="text-[#616371]">Makas Farkı</span>
+          <span className="font-semibold text-[#494D5F]">
             {formatPrice(spread, decimalPlaces)} {unit}
           </span>
         </div>
@@ -149,19 +149,19 @@ export default function HistoryChartPage({ rates, selectedCode, onSelectCode }) 
 
   return (
     <div className="space-y-5">
-      {/* Üst Başlık ve Hızlı Kalem Seçici */}
+      {/* Üst Başlık ve Zaman Aralığı */}
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-extrabold tracking-tight text-[#0F172A]">
+          <h1 className="text-2xl font-extrabold tracking-tight text-[#010109]">
             Kur Geçmişi ve Grafik Analiz
           </h1>
-          <p className="text-sm text-[#475569] mt-0.5">
+          <p className="text-sm text-[#616371] mt-0.5">
             Seçili kalemin tarihsel alış ve satış fiyat hareketleri ile dönem istatistikleri.
           </p>
         </div>
 
         {/* Zaman Aralığı Butonları */}
-        <div className="flex items-center gap-1.5 bg-white p-1 rounded-xl border border-[#E2E8F0] shadow-sm">
+        <div className="flex items-center gap-1.5 bg-white p-1 rounded-xl border border-[#E4E4E7] shadow-sm">
           {TIME_RANGES.map((tr) => {
             const active = range === tr.id;
             return (
@@ -171,8 +171,8 @@ export default function HistoryChartPage({ rates, selectedCode, onSelectCode }) 
                 onClick={() => setRange(tr.id)}
                 className={`px-3.5 py-2 rounded-lg text-xs font-bold transition ${
                   active
-                    ? 'bg-[#0F172A] text-white shadow-sm'
-                    : 'text-[#475569] hover:text-[#0F172A] hover:bg-[#F8FAFC]'
+                    ? 'bg-[#023E8A] text-white shadow-sm'
+                    : 'text-[#616371] hover:text-[#023E8A] hover:bg-[#E5F0FF]/50'
                 }`}
               >
                 {tr.label}
@@ -183,12 +183,12 @@ export default function HistoryChartPage({ rates, selectedCode, onSelectCode }) 
       </div>
 
       {/* Kalem Seçici & Hızlı Kısayollar */}
-      <div className="bg-white rounded-2xl border border-[#E2E8F0] p-4 shadow-sm flex flex-wrap items-center justify-between gap-4">
+      <div className="bs-card p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3">
           <div className="min-w-[260px]">
             <label
               htmlFor="history-item-select"
-              className="block text-[11px] font-bold uppercase tracking-wider text-[#475569] mb-1"
+              className="block text-[11px] font-bold uppercase tracking-wider text-[#616371] mb-1"
             >
               Kalem Seçimi
             </label>
@@ -196,7 +196,7 @@ export default function HistoryChartPage({ rates, selectedCode, onSelectCode }) 
               id="history-item-select"
               value={activeCode}
               onChange={(e) => onSelectCode(e.target.value)}
-              className="w-full px-3.5 py-2 bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl text-sm font-bold text-[#0F172A] focus:outline-none focus:ring-2 focus:ring-amber-500/30 focus:border-amber-500"
+              className="w-full px-3.5 py-2 bg-[#F3F3F4] border border-[#E4E4E7] rounded-xl text-sm font-bold text-[#010109] focus:outline-none focus:ring-2 focus:ring-[#023E8A]/20 focus:border-[#023E8A]"
             >
               {Object.entries(groupedItems).map(([category, items]) => (
                 <optgroup
@@ -225,8 +225,8 @@ export default function HistoryChartPage({ rates, selectedCode, onSelectCode }) 
                   onClick={() => onSelectCode(code)}
                   className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
                     isSelected
-                      ? 'bg-amber-50 border-amber-300 text-amber-800'
-                      : 'bg-[#F8FAFC] border-[#E2E8F0] text-[#475569] hover:text-[#0F172A] hover:bg-white'
+                      ? 'bg-[#E5F0FF] border-[#7CB4FD] text-[#023E8A]'
+                      : 'bg-[#F3F3F4] border-[#E4E4E7] text-[#494D5F] hover:text-[#023E8A] hover:bg-white'
                   }`}
                 >
                   {found.name.replace(' (0.995)', '').replace(' (Yeni)', '').replace(' (Gram)', '')}
@@ -238,24 +238,24 @@ export default function HistoryChartPage({ rates, selectedCode, onSelectCode }) 
 
         {/* Seçili Kalem Anlık Fiyat Özeti */}
         {liveItem && (
-          <div className="flex items-center gap-5 bg-[#F8FAFC] px-4 py-2.5 rounded-xl border border-[#E2E8F0] tabular-nums">
+          <div className="flex items-center gap-5 bg-[#F3F3F4] px-4 py-2.5 rounded-xl border border-[#E4E4E7] tabular-nums">
             <div>
-              <div className="text-[11px] font-semibold text-[#475569]">Anlık Alış</div>
-              <div className="text-lg font-extrabold text-[#0F172A]">
+              <div className="text-[11px] font-semibold text-[#616371]">Anlık Alış</div>
+              <div className="text-lg font-extrabold text-[#010109]">
                 {formatPrice(liveItem.finalBuy, liveItem.decimalPlaces)} {unit}
               </div>
             </div>
-            <div className="h-8 w-px bg-[#E2E8F0]" />
+            <div className="h-8 w-px bg-[#E4E4E7]" />
             <div>
-              <div className="text-[11px] font-semibold text-[#475569]">Anlık Satış</div>
-              <div className="text-lg font-extrabold text-[#16A34A]">
+              <div className="text-[11px] font-semibold text-[#616371]">Anlık Satış</div>
+              <div className="text-lg font-extrabold text-[#178541]">
                 {formatPrice(liveItem.finalSell, liveItem.decimalPlaces)} {unit}
               </div>
             </div>
             <button
               type="button"
               onClick={() => fetchHistory(activeCode, range)}
-              className="p-2 rounded-lg bg-white border border-[#E2E8F0] text-[#475569] hover:text-[#0F172A] transition"
+              className="p-2 rounded-lg bg-white border border-[#E4E4E7] text-[#616371] hover:text-[#023E8A] transition"
               title="Grafiği yenile"
             >
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -265,32 +265,32 @@ export default function HistoryChartPage({ rates, selectedCode, onSelectCode }) 
       </div>
 
       {/* Ana Grafik Kartı */}
-      <div className="bg-white rounded-2xl border border-[#E2E8F0] p-5 shadow-sm">
+      <div className="bs-card p-5">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
           <div>
-            <h2 className="text-base font-extrabold text-[#0F172A]">
+            <h2 className="text-base font-extrabold text-[#010109]">
               {historyData?.name || liveItem?.name || activeCode} — Alış &amp; Satış Fiyat Hareketi
             </h2>
-            <p className="text-xs text-[#475569]">
+            <p className="text-xs text-[#616371]">
               Son {TIME_RANGES.find((t) => t.id === range)?.label} ({chartPoints.length} veri noktası)
             </p>
           </div>
         </div>
 
         {error && (
-          <div className="mb-4 p-3 rounded-xl bg-red-50 border border-red-200 text-sm text-[#DC2626] font-medium">
+          <div className="mb-4 p-3 rounded-xl bg-[#F8D9DF] border border-[#E73A41]/30 text-sm text-[#B91228] font-medium">
             {error}
           </div>
         )}
 
         <div className="h-[380px] w-full">
           {loading && chartPoints.length === 0 ? (
-            <div className="h-full flex items-center justify-center text-sm text-[#475569]">
-              <RefreshCw className="w-5 h-5 animate-spin mr-2" />
+            <div className="h-full flex items-center justify-center text-sm text-[#616371]">
+              <RefreshCw className="w-5 h-5 animate-spin mr-2 text-[#023E8A]" />
               Grafik verileri yükleniyor...
             </div>
           ) : chartPoints.length === 0 ? (
-            <div className="h-full flex items-center justify-center text-sm text-[#475569]">
+            <div className="h-full flex items-center justify-center text-sm text-[#616371]">
               Bu zaman aralığında henüz kayıt bulunmuyor.
             </div>
           ) : (
@@ -301,25 +301,25 @@ export default function HistoryChartPage({ rates, selectedCode, onSelectCode }) 
               >
                 <defs>
                   <linearGradient id="sellFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#16A34A" stopOpacity={0.18} />
-                    <stop offset="95%" stopColor="#16A34A" stopOpacity={0.01} />
+                    <stop offset="5%" stopColor="#1EA853" stopOpacity={0.18} />
+                    <stop offset="95%" stopColor="#1EA853" stopOpacity={0.01} />
                   </linearGradient>
                   <linearGradient id="buyFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#2563EB" stopOpacity={0.14} />
-                    <stop offset="95%" stopColor="#2563EB" stopOpacity={0.01} />
+                    <stop offset="5%" stopColor="#023E8A" stopOpacity={0.16} />
+                    <stop offset="95%" stopColor="#023E8A" stopOpacity={0.01} />
                   </linearGradient>
                 </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+                <CartesianGrid strokeDasharray="3 3" stroke="#E4E4E7" vertical={false} />
                 <XAxis
                   dataKey="label"
-                  tick={{ fill: '#475569', fontSize: 11 }}
+                  tick={{ fill: '#616371', fontSize: 11 }}
                   tickLine={false}
-                  axisLine={{ stroke: '#E2E8F0' }}
+                  axisLine={{ stroke: '#E4E4E7' }}
                   minTickGap={35}
                 />
                 <YAxis
                   domain={yDomain}
-                  tick={{ fill: '#475569', fontSize: 11 }}
+                  tick={{ fill: '#616371', fontSize: 11 }}
                   tickLine={false}
                   axisLine={false}
                   width={78}
@@ -340,22 +340,22 @@ export default function HistoryChartPage({ rates, selectedCode, onSelectCode }) 
                   type="monotone"
                   dataKey="finalSell"
                   name="Satış Fiyatı"
-                  stroke="#16A34A"
+                  stroke="#1EA853"
                   strokeWidth={2.5}
                   fill="url(#sellFill)"
                   dot={false}
-                  activeDot={{ r: 5, fill: '#16A34A', stroke: '#FFFFFF', strokeWidth: 2 }}
+                  activeDot={{ r: 5, fill: '#1EA853', stroke: '#FFFFFF', strokeWidth: 2 }}
                   isAnimationActive={false}
                 />
                 <Area
                   type="monotone"
                   dataKey="finalBuy"
                   name="Alış Fiyatı"
-                  stroke="#2563EB"
+                  stroke="#023E8A"
                   strokeWidth={2}
                   fill="url(#buyFill)"
                   dot={false}
-                  activeDot={{ r: 5, fill: '#2563EB', stroke: '#FFFFFF', strokeWidth: 2 }}
+                  activeDot={{ r: 5, fill: '#023E8A', stroke: '#FFFFFF', strokeWidth: 2 }}
                   isAnimationActive={false}
                 />
               </AreaChart>
@@ -366,76 +366,76 @@ export default function HistoryChartPage({ rates, selectedCode, onSelectCode }) 
 
       {/* Özet İstatistik Kartları (4 Kart) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-2xl border border-[#E2E8F0] p-5 shadow-sm">
+        <div className="bs-card-hover p-5">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-[#475569]">
+            <span className="text-xs font-bold uppercase tracking-wider text-[#616371]">
               Dönem En Yüksek
             </span>
-            <div className="w-8 h-8 rounded-lg bg-green-50 border border-green-200 flex items-center justify-center">
-              <TrendingUp className="w-4 h-4 text-[#16A34A]" />
+            <div className="w-8 h-8 rounded-lg bg-[#ECFCF2] border border-[#1EA853]/30 flex items-center justify-center">
+              <TrendingUp className="w-4 h-4 text-[#178541]" />
             </div>
           </div>
-          <div className="text-2xl font-extrabold text-[#0F172A] tabular-nums">
+          <div className="text-2xl font-extrabold text-[#010109] tabular-nums">
             {formatPrice(summary.periodHigh, decimalPlaces)}
-            {unit && <span className="text-sm font-bold text-[#475569] ml-1">{unit}</span>}
+            {unit && <span className="text-sm font-bold text-[#616371] ml-1">{unit}</span>}
           </div>
-          <p className="text-xs text-[#475569] mt-1">Seçili aralıktaki en yüksek satış</p>
+          <p className="text-xs text-[#616371] mt-1">Seçili aralıktaki en yüksek satış</p>
         </div>
 
-        <div className="bg-white rounded-2xl border border-[#E2E8F0] p-5 shadow-sm">
+        <div className="bs-card-hover p-5">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-[#475569]">
+            <span className="text-xs font-bold uppercase tracking-wider text-[#616371]">
               Dönem En Düşük
             </span>
-            <div className="w-8 h-8 rounded-lg bg-red-50 border border-red-200 flex items-center justify-center">
-              <TrendingDown className="w-4 h-4 text-[#DC2626]" />
+            <div className="w-8 h-8 rounded-lg bg-[#F8D9DF] border border-[#E73A41]/30 flex items-center justify-center">
+              <TrendingDown className="w-4 h-4 text-[#B91228]" />
             </div>
           </div>
-          <div className="text-2xl font-extrabold text-[#0F172A] tabular-nums">
+          <div className="text-2xl font-extrabold text-[#010109] tabular-nums">
             {formatPrice(summary.periodLow, decimalPlaces)}
-            {unit && <span className="text-sm font-bold text-[#475569] ml-1">{unit}</span>}
+            {unit && <span className="text-sm font-bold text-[#616371] ml-1">{unit}</span>}
           </div>
-          <p className="text-xs text-[#475569] mt-1">Seçili aralıktaki en düşük alış</p>
+          <p className="text-xs text-[#616371] mt-1">Seçili aralıktaki en düşük alış</p>
         </div>
 
-        <div className="bg-white rounded-2xl border border-[#E2E8F0] p-5 shadow-sm">
+        <div className="bs-card-hover p-5">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-[#475569]">
+            <span className="text-xs font-bold uppercase tracking-wider text-[#616371]">
               Dönem Ortalaması
             </span>
-            <div className="w-8 h-8 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-center">
-              <BarChart3 className="w-4 h-4 text-blue-600" />
+            <div className="w-8 h-8 rounded-lg bg-[#CBF1F3] border border-[#007D8C]/25 flex items-center justify-center">
+              <BarChart3 className="w-4 h-4 text-[#007D8C]" />
             </div>
           </div>
-          <div className="text-2xl font-extrabold text-[#0F172A] tabular-nums">
+          <div className="text-2xl font-extrabold text-[#010109] tabular-nums">
             {formatPrice(summary.averageSell, decimalPlaces)}
-            {unit && <span className="text-sm font-bold text-[#475569] ml-1">{unit}</span>}
+            {unit && <span className="text-sm font-bold text-[#616371] ml-1">{unit}</span>}
           </div>
-          <p className="text-xs text-[#475569] mt-1 tabular-nums">
+          <p className="text-xs text-[#616371] mt-1 tabular-nums">
             Ort. Alış: {formatPrice(summary.averageBuy, decimalPlaces)} {unit}
           </p>
         </div>
 
-        <div className="bg-white rounded-2xl border border-[#E2E8F0] p-5 shadow-sm">
+        <div className="bs-card-hover p-5">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-[#475569]">
+            <span className="text-xs font-bold uppercase tracking-wider text-[#616371]">
               Değişim Oranı
             </span>
             <div
               className={`w-8 h-8 rounded-lg border flex items-center justify-center ${
                 isPositive
-                  ? 'bg-green-50 border-green-200'
-                  : 'bg-red-50 border-red-200'
+                  ? 'bg-[#ECFCF2] border-[#1EA853]/30'
+                  : 'bg-[#F8D9DF] border-[#E73A41]/30'
               }`}
             >
               <Activity
-                className={`w-4 h-4 ${isPositive ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}
+                className={`w-4 h-4 ${isPositive ? 'text-[#178541]' : 'text-[#B91228]'}`}
               />
             </div>
           </div>
           <div
             className={`text-2xl font-extrabold tabular-nums flex items-center gap-1 ${
-              isPositive ? 'text-[#16A34A]' : 'text-[#DC2626]'
+              isPositive ? 'text-[#178541]' : 'text-[#B91228]'
             }`}
           >
             {isPositive ? (
@@ -445,7 +445,7 @@ export default function HistoryChartPage({ rates, selectedCode, onSelectCode }) 
             )}
             <span>{formatPercent(changePct)}</span>
           </div>
-          <p className="text-xs text-[#475569] mt-1 tabular-nums">
+          <p className="text-xs text-[#616371] mt-1 tabular-nums">
             Başlangıç: {formatPrice(summary.firstSell, decimalPlaces)} {unit}
           </p>
         </div>

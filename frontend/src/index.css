@@ -2,13 +2,104 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  /* Bilsoft 2025 Ana Palet — Surf The Web */
+  --bs-primary: #023E8A;
+  --bs-primary-50: #E5F0FF;
+  --bs-primary-100: #B0D2FE;
+  --bs-primary-200: #7CB4FD;
+  --bs-primary-300: #509AFF;
+  --bs-primary-400: #0062E0;
+  --bs-primary-500: #0055C7;
+  --bs-primary-600: #003895;
+  --bs-primary-700: #02387E;
+  --bs-primary-800: #023374;
+  --bs-primary-900: #011F4B;
+
+  /* Bilsoft 2025 Aksiyon / CTA — Turmeric */
+  --bs-turmeric: #F48220;
+  --bs-turmeric-50: #FFF4D8;
+  --bs-turmeric-100: #FFEFC7;
+  --bs-turmeric-200: #FEE2AB;
+  --bs-turmeric-300: #FFD583;
+  --bs-turmeric-400: #F79D4F;
+  --bs-turmeric-500: #F6943F;
+  --bs-turmeric-700: #E16F0B;
+  --bs-turmeric-900: #A95308;
+
+  /* Temel Siyah & Beyaz */
+  --bs-white: #FFFFFF;
+  --bs-black: #010109;
+
+  /* Yardımcı — Pagoda Blue / Teal */
+  --bs-teal: #007D8C;
+  --bs-teal-pastel: #CBF1F3;
+
+  /* Nötr Palet */
+  --bs-neutral-50: #FFFFFF;
+  --bs-neutral-100: #F3F3F4;
+  --bs-neutral-200: #E4E4E7;
+  --bs-neutral-300: #A6AAB4;
+  --bs-neutral-400: #808392;
+  --bs-neutral-500: #616371;
+  --bs-neutral-600: #494D5F;
+  --bs-neutral-700: #28283A;
+  --bs-neutral-800: #1D1F2A;
+  --bs-neutral-900: #010109;
+
+  /* Anlamsal (Semantic) Renkler */
+  --bs-success-50: #ECFCF2;
+  --bs-success-500: #1EA853;
+  --bs-success-600: #178541;
+  --bs-success-700: #116130;
+
+  --bs-warning-50: #FFEFC7;
+  --bs-warning-500: #FFA41B;
+  --bs-warning-600: #F09000;
+
+  --bs-error-50: #F8D9DF;
+  --bs-error-500: #E73A41;
+  --bs-error-600: #B91228;
+  --bs-error-700: #8D1932;
+
+  /* Kurumsal Gradient & Katmanlı Gölgeler */
+  --bs-gradient-primary: linear-gradient(135deg, #023374 0%, #003895 55%, #0055C7 100%);
+  --bs-shadow-card: 0 1px 2px rgba(1, 1, 9, 0.04), 0 8px 24px rgba(2, 62, 138, 0.06);
+  --bs-shadow-card-hover: 0 4px 10px rgba(1, 1, 9, 0.06), 0 14px 32px rgba(2, 62, 138, 0.11);
+}
+
 @layer base {
   html,
   body {
-    background-color: #F8FAFC;
-    color: #0F172A;
-    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background-color: var(--bs-neutral-100);
+    color: var(--bs-neutral-900);
+    font-family: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   }
+}
+
+.bg-bilsoft-gradient {
+  background: var(--bs-gradient-primary);
+}
+
+.bs-card {
+  background-color: var(--bs-white);
+  border: 1px solid var(--bs-neutral-200);
+  border-radius: 1rem;
+  box-shadow: var(--bs-shadow-card);
+}
+
+.bs-card-hover {
+  background-color: var(--bs-white);
+  border: 1px solid var(--bs-neutral-200);
+  border-radius: 1rem;
+  box-shadow: var(--bs-shadow-card);
+  transition: transform 180ms ease, box-shadow 180ms ease, border-color 180ms ease;
+}
+
+.bs-card-hover:hover {
+  transform: translateY(-2px);
+  border-color: var(--bs-primary-100);
+  box-shadow: var(--bs-shadow-card-hover);
 }
 
 .tabular-nums {
@@ -17,10 +108,10 @@
 
 @keyframes softFlashGreen {
   0% {
-    background-color: rgba(22, 163, 74, 0.22);
+    background-color: rgba(30, 168, 83, 0.22);
   }
   40% {
-    background-color: rgba(22, 163, 74, 0.12);
+    background-color: rgba(30, 168, 83, 0.12);
   }
   100% {
     background-color: transparent;
@@ -29,10 +120,10 @@
 
 @keyframes softFlashRed {
   0% {
-    background-color: rgba(220, 38, 38, 0.22);
+    background-color: rgba(231, 58, 65, 0.22);
   }
   40% {
-    background-color: rgba(220, 38, 38, 0.12);
+    background-color: rgba(231, 58, 65, 0.12);
   }
   100% {
     background-color: transparent;

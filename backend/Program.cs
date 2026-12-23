@@ -1,6 +1,7 @@
 using KuyumcuKur.Api.Data;
 using KuyumcuKur.Api.Hubs;
 using KuyumcuKur.Api.Services;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -30,8 +31,19 @@ if (string.IsNullOrWhiteSpace(connectionString))
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseNpgsql(connectionString));
 
-// 3. Caching, SignalR, Controllers & Swagger
+// 3. Caching, DataProtection (repo dışında kalıcı anahtar deposu), SignalR, Controllers & Swagger
 builder.Services.AddMemoryCache();
+
+var dataProtectionKeysDir = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+    "KuyumcuKur",
+    "DataProtectionKeys");
+Directory.CreateDirectory(dataProtectionKeysDir);
+
+builder.Services.AddDataProtection()
+    .SetApplicationName("KuyumcuKur.Api")
+    .PersistKeysToFileSystem(new DirectoryInfo(dataProtectionKeysDir));
+
 builder.Services.AddSignalR();
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
@@ -59,12 +71,20 @@ builder.Services.AddHttpClient("BilsoftV5Api", client =>
     client.Timeout = TimeSpan.FromSeconds(20);
 });
 
+builder.Services.AddHttpClient("TcmbClient", client =>
+{
+    client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/xml, text/xml");
+    client.Timeout = TimeSpan.FromSeconds(8);
+});
+
 // 5. Domain Services & Background 3-Second Engine
 builder.Services.AddSingleton<RateEngineState>();
 builder.Services.AddSingleton<RateCalculationService>();
 builder.Services.AddSingleton<RateCacheService>();
 builder.Services.AddSingleton<BilsoftApiService>();
 builder.Services.AddSingleton<BilsoftV5ApiService>();
+builder.Services.AddSingleton<BilsoftV5PosService>();
+builder.Services.AddSingleton<TcmbRateService>();
 
 builder.Services.AddSingleton<LiveSimulationProvider>();
 builder.Services.AddSingleton<IRateProvider, HaremAltinProvider>();
