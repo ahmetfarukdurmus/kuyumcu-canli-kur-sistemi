@@ -28,6 +28,13 @@ dist-ssr/
 .pg_init_pw.tmp
 *.log
 
+# Network Dumps, Captures & API Exports
+*.har
+*.dmp
+*.postman_collection.json
+*.postman_environment.json
+*postman*.json
+
 # OS / Editor
 .DS_Store
 Thumbs.db
